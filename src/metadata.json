@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "KWin/Effect",
+    "KPlugin": {
+        "Category": "Window Management",
+        "Description": "Unified single-scene workspace overview, customizable 2D desktop grid, and app launcher",
+        "EnabledByDefault": false,
+        "Id": "plasmaplus",
+        "License": "BSD-2-Clause",
+        "Name": "Plasma Plus",
+        "Version": "1.0.0"
+    },
+    "X-KDE-ConfigModule": "kwin_plasmaplus_config",
+    "X-KDE-Ordering": 70,
+    "X-Plasma-API": "declarativescript"
+}

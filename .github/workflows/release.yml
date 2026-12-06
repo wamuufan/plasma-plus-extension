@@ -1,0 +1,139 @@
+name: Build and Release Plasma Plus Extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version override (e.g. v2). Leave empty to auto-increment from the latest vN release."
+        type: string
+        required: false
+        default: ""
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-release:
+    name: Build & Publish Universal Archive (Debian 13 / Qt 6.8)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          rm -rf "${GITHUB_WORKSPACE:?}"/* "${GITHUB_WORKSPACE:?}"/.[!.]* "${GITHUB_WORKSPACE:?}"/..?* 2>/dev/null || true
+          git init --object-format=sha256 -b main "${GITHUB_WORKSPACE}"
+          AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -C "${GITHUB_WORKSPACE}" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/main"
+          git -C "${GITHUB_WORKSPACE}" checkout --force -B main refs/remotes/origin/main
+
+      - name: Resolve release tag
+        id: resolve-tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_RELEASE_TAG#"${INPUT_RELEASE_TAG%%[![:space:]]*}"}"
+          TAG="${TAG%"${TAG##*[![:space:]]}"}"
+
+          if [[ -n "${TAG}" ]]; then
+            if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "Error: Invalid release_tag '${TAG}' (allowed: A-Z, a-z, 0-9, ., _, -)." >&2
+              exit 1
+            fi
+          else
+            MAX_VER=0
+            RELEASES="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' || true)"
+            while IFS= read -r rel_tag; do
+              if [[ "${rel_tag}" =~ ^v([0-9]+)$ ]]; then
+                num=$((10#${BASH_REMATCH[1]}))
+                if (( num > MAX_VER )); then
+                  MAX_VER="${num}"
+                fi
+              fi
+            done <<< "${RELEASES}"
+            TAG="v$((MAX_VER + 1))"
+          fi
+
+          printf 'tag=%s\n' "${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Build universal archive in debian:trixie
+        run: |
+          set -euo pipefail
+          DOCKER_ARGS=(
+            --rm
+            -v "${GITHUB_WORKSPACE}:/work"
+            -w /work
+            -e "HOST_UID=$(id -u)"
+            -e "HOST_GID=$(id -g)"
+          )
+          docker run "${DOCKER_ARGS[@]}" debian:trixie bash -c '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              ca-certificates bash tar gzip coreutils findutils g++ \
+              qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-declarative-dev-tools \
+              libkf6coreaddons-dev libkf6config-dev libkf6globalaccel-dev \
+              libkf6i18n-dev libkf6kcmutils-dev libkf6configwidgets-dev
+
+            bash ./scripts/build.sh
+
+            mkdir -p dist-out
+            cp plasma-plus-extension-linux-x86_64.tar.gz plasma-plus-extension-linux-x86_64.tar.gz.sha256 dist-out/
+            chown -R "${HOST_UID}:${HOST_GID}" dist-out
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            dist-out/plasma-plus-extension-linux-x86_64.tar.gz
+            dist-out/plasma-plus-extension-linux-x86_64.tar.gz.sha256
+          )
+          for asset in "${ASSETS[@]}"; do
+            if [[ ! -f "${asset}" ]]; then
+              echo "Error: Missing release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          cat > "${NOTES_FILE}" << 'EOF'
+          Universal Linux x86_64 release of **Plasma Plus Extension** for KDE Plasma 6 Wayland (`KWin 6.3`–`6.8+`, `Qt 6.8+`).
+
+          Because the engine runs as a declarative KWin `SceneEffect` backed by a pure Qt 6 / KF6 QML extension plugin (`org.plasmaplus.private`), a **single universal archive** works across distributions (Debian 13, openSUSE Leap 16.1, Kubuntu 26.04+, Arch Linux, Fedora, and openSUSE Tumbleweed) and survives KWin updates without recompiling.
+
+          ### Quick Install
+          ```bash
+          sha256sum -c plasma-plus-extension-linux-x86_64.tar.gz.sha256
+          tar -xzf plasma-plus-extension-linux-x86_64.tar.gz
+          cd plasma-plus-extension-linux-x86_64
+          ./install.sh
+          ```
+
+          See `INSTALLATION.md` inside the archive for dependency notes, source build instructions, and uninstall steps.
+          EOF
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Plasma Plus Extension ${TAG}" \
+              --notes-file "${NOTES_FILE}"
+          fi

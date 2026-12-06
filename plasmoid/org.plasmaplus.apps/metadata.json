@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Plasma Plus Contributors"
+            }
+        ],
+        "Category": "Application Launchers",
+        "Description": "Opens the App Grid inside Plasma Plus Overview",
+        "Icon": "view-grid-symbolic",
+        "Id": "org.plasmaplus.apps",
+        "License": "BSD-2-Clause",
+        "Name": "Plasma Plus Show Apps",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

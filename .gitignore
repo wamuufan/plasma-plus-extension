@@ -1,0 +1,55 @@
+# Build & Staging Directories
+/build/
+/target/
+/dist-pkg/
+/PlasmaPlus-bin/
+/CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Compiled Binaries, Shared Libraries & Qt/MOC/QML Artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.moc
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+*.qmlc
+*.jsc
+
+# Release Packages & Checksums
+*.tar.gz
+*.tar.gz.sha256
+*.rpm
+*.deb
+*.pkg.tar.zst
+*.zip
+
+# Secrets & Local Env Overrides
+.env
+.env.*
+!.env.example
+!scripts/brand.env
+*.pem
+*.key
+
+# Editor, IDE & OS Metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+*.swp
+*.swo
+*.swn
+*.bak
+*.tmp
+*.user
+/.vscode/
+/.idea/
+/.clangd/
+.cache/

@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Workspace overview, app grid, layout, and touchpad gesture settings",
+        "Icon": "view-grid-symbolic",
+        "License": "BSD-2-Clause",
+        "Name": "Plasma Plus",
+        "Version": "1.0.0"
+    },
+    "X-KDE-Keywords": "Plasma Plus,Overview,App Grid,Gestures,Touchpad,Workspaces",
+    "X-KDE-System-Settings-Parent-Category": "windowmanagement"
+}

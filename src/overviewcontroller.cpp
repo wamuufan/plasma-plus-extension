@@ -1,0 +1,1246 @@
+#include "overviewcontroller.h"
+#include "brand.h"
+
+#include <KConfigGroup>
+#include <KSharedConfig>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QGuiApplication>
+#include <QStyleHints>
+
+static int s_lastSwipeDir = OverviewController::DirInvalid;
+
+static int directionIndex(int dir)
+{
+    switch (dir) {
+    case OverviewController::DirUp:
+        return 0;
+    case OverviewController::DirDown:
+        return 1;
+    case OverviewController::DirLeft:
+        return 2;
+    case OverviewController::DirRight:
+        return 3;
+    default:
+        return -1;
+    }
+}
+
+OverviewController::OverviewController(QObject *parent)
+    : QObject(parent)
+    , m_appsModel(new AppListModel(this))
+    , m_shutdownTimer(new QTimer(this))
+    , m_swipeEndTimer(new QTimer(this))
+{
+    m_shutdownTimer->setSingleShot(true);
+    connect(m_shutdownTimer, &QTimer::timeout, this, &OverviewController::realDeactivate);
+
+    // Safety watchdog if finger release happens without a cancel or activation event
+    m_swipeEndTimer->setSingleShot(true);
+    m_swipeEndTimer->setInterval(380);
+    connect(m_swipeEndTimer, &QTimer::timeout, this, [this]() {
+        if (m_swipeTarget != SwipeTarget::None
+            && (!m_lastProgressEventTimer.isValid() || m_lastProgressEventTimer.elapsed() >= 380)) {
+            finishSwipe(false);
+        }
+    });
+
+    loadSystemSettings();
+
+    QDBusConnection::sessionBus().connect(
+        QStringLiteral("org.kde.kglobalaccel"),
+        QStringLiteral("/component/plasmashell"),
+        QStringLiteral("org.kde.kglobalaccel.Component"),
+        QStringLiteral("globalShortcutPressed"),
+        this,
+        SLOT(handlePlasmaGlobalShortcutPressed(QString,QString,qlonglong)));
+
+    QDBusConnection::sessionBus().connect(
+        QString(),
+        QStringLiteral("/PlasmaPlus"),
+        QStringLiteral("org.plasmaplus.Config"),
+        QStringLiteral("ReloadRequested"),
+        this,
+        SLOT(reloadConfiguration()));
+}
+
+OverviewController::~OverviewController() = default;
+
+int OverviewController::configuredSwipeAction(int fingers, int dir) const
+{
+    if (fingers == 3) {
+        switch (dir) {
+        case DirUp:
+            return m_cfg.swipe3Up;
+        case DirDown:
+            return m_cfg.swipe3Down;
+        case DirLeft:
+            return m_cfg.swipe3Left;
+        case DirRight:
+            return m_cfg.swipe3Right;
+        default:
+            return OverviewConfig::Disabled;
+        }
+    }
+    if (fingers == 4) {
+        switch (dir) {
+        case DirUp:
+            return m_cfg.swipe4Up;
+        case DirDown:
+            return m_cfg.swipe4Down;
+        case DirLeft:
+            return m_cfg.swipe4Left;
+        case DirRight:
+            return m_cfg.swipe4Right;
+        default:
+            return OverviewConfig::Disabled;
+        }
+    }
+    return OverviewConfig::Disabled;
+}
+
+void OverviewController::loadSystemSettings()
+{
+    auto kdeCfg = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
+    kdeCfg->reparseConfiguration();
+    const KConfigGroup kdeGroup = kdeCfg->group(QStringLiteral("KDE"));
+    const double animFactor = kdeGroup.readEntry(QStringLiteral("AnimationDurationFactor"), 1.0);
+    const int newDuration = (animFactor <= 0.0) ? 0 : qMax(0, qRound(300.0 * animFactor));
+    if (m_animationDuration != newDuration) {
+        m_animationDuration = newDuration;
+        Q_EMIT animationDurationChanged();
+    }
+
+    auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
+    kwinCfg->reparseConfiguration();
+    const KConfigGroup windowsGroup = kwinCfg->group(QStringLiteral("Windows"));
+    const KConfigGroup pluginsGroup = kwinCfg->group(QStringLiteral("Plugins"));
+    const KConfigGroup blurGroup = kwinCfg->group(QStringLiteral("Effect-blur"));
+    KConfigGroup overviewGroup = kwinCfg->group(QString::fromLatin1(PlasmaPlusBrand::kEffectConfigGroup));
+
+    const bool newWrap = windowsGroup.readEntry(QStringLiteral("RollOverDesktops"), false);
+    bool layoutDirty = false;
+    if (m_wrapAroundDesktops != newWrap) {
+        m_wrapAroundDesktops = newWrap;
+        layoutDirty = true;
+    }
+
+    // Clean up legacy shortcut sync keys without calling KGlobalAccel
+    bool cleanedLegacyKeys = false;
+    if (overviewGroup.hasKey(QStringLiteral("ApplyQuickShortcuts"))) {
+        overviewGroup.deleteEntry(QStringLiteral("ApplyQuickShortcuts"));
+        cleanedLegacyKeys = true;
+    }
+    if (overviewGroup.hasKey(QStringLiteral("RestoreStockShortcuts"))) {
+        overviewGroup.deleteEntry(QStringLiteral("RestoreStockShortcuts"));
+        cleanedLegacyKeys = true;
+    }
+    if (cleanedLegacyKeys) {
+        kwinCfg->sync();
+    }
+
+    const bool blurOn = pluginsGroup.readEntry(QStringLiteral("blurEnabled"), true);
+    const int rawStrength = qBound(1, blurGroup.readEntry(QStringLiteral("BlurStrength"), 12), 15);
+    const qreal normalizedBlur = 0.20 + (static_cast<qreal>(rawStrength - 1) / 14.0) * 0.80;
+
+    if (m_blurEnabled != blurOn || !qFuzzyCompare(m_blurStrength, normalizedBlur)) {
+        m_blurEnabled = blurOn;
+        m_blurStrength = normalizedBlur;
+        Q_EMIT blurSettingsChanged();
+    }
+
+    const OverviewConfig::OverviewConfig newCfg = OverviewConfig::loadOverviewConfig(overviewGroup);
+    if (m_cfg != newCfg) {
+        m_cfg = newCfg;
+        ++m_gestureConfigRevision;
+        Q_EMIT configChanged();
+        layoutDirty = true;
+    }
+    if (layoutDirty) {
+        Q_EMIT desktopLayoutChanged();
+    }
+
+    m_appsModel->setHideDockedApps(m_cfg.hideDockedAppsInGrid);
+    m_appsModel->setMaxItemsPerPage(m_cfg.appGridColumns * m_cfg.appGridRows);
+    m_appsModel->setFreePlacement(m_cfg.appGridFreePlacement);
+    m_appsModel->setFoldersDisabled(m_cfg.folderMode == OverviewConfig::FoldersDisabled);
+
+    if (auto *hints = QGuiApplication::styleHints()) {
+        m_doubleTapThresholdMs = qBound(240, hints->mouseDoubleClickInterval(), 420);
+    }
+}
+
+void OverviewController::reloadConfiguration()
+{
+    loadSystemSettings();
+    m_appsModel->reload();
+}
+
+void OverviewController::setOverviewFactor(qreal factor)
+{
+    const qreal clamped = qBound<qreal>(0.0, factor, 1.0);
+    if (qFuzzyCompare(m_overviewFactor, clamped)) {
+        return;
+    }
+    m_overviewFactor = clamped;
+    Q_EMIT partialActivationFactorChanged();
+    Q_EMIT overviewFactorChanged();
+}
+
+void OverviewController::setAppsFactor(qreal factor)
+{
+    const qreal clamped = qBound<qreal>(0.0, factor, 1.0);
+    if (qFuzzyCompare(m_appsFactor, clamped)) {
+        return;
+    }
+    m_appsFactor = clamped;
+    Q_EMIT appsFactorChanged();
+}
+
+void OverviewController::setFolderOpen(bool open)
+{
+    if (m_folderOpen == open) {
+        return;
+    }
+    m_folderOpen = open;
+    Q_EMIT folderOpenChanged();
+}
+
+void OverviewController::setGestureFlags(bool overviewGesturing, bool appsGesturing)
+{
+    if (m_overviewGestureInProgress != overviewGesturing) {
+        m_overviewGestureInProgress = overviewGesturing;
+        Q_EMIT gestureInProgressChanged();
+    }
+    if (m_appsGestureInProgress != appsGesturing) {
+        m_appsGestureInProgress = appsGesturing;
+        Q_EMIT appsGestureInProgressChanged();
+    }
+}
+
+void OverviewController::setDesktopGesture(bool inProgress, qreal offset)
+{
+    const qreal clamped = qBound<qreal>(-1.0, offset, 1.0);
+    if (m_desktopGestureInProgress == inProgress && qFuzzyCompare(1.0 + m_desktopGestureOffset, 1.0 + clamped)) {
+        return;
+    }
+    m_desktopGestureInProgress = inProgress;
+    m_desktopGestureOffset = clamped;
+    Q_EMIT desktopGestureChanged();
+}
+
+void OverviewController::setCarouselAnimating(bool animating)
+{
+    if (m_carouselAnimating == animating) {
+        return;
+    }
+    m_carouselAnimating = animating;
+    m_desktopTransitionTimer.restart();
+    Q_EMIT carouselAnimatingChanged();
+}
+
+void OverviewController::setWindowDragActive(bool active)
+{
+    if (m_windowDragActive == active) {
+        return;
+    }
+    m_windowDragActive = active;
+    Q_EMIT windowDragActiveChanged();
+}
+
+void OverviewController::setHostDesktopCount(int count)
+{
+    const int normalized = qMax(1, count);
+    if (m_hostDesktopCount == normalized) {
+        return;
+    }
+    m_hostDesktopCount = normalized;
+    Q_EMIT desktopLayoutChanged();
+}
+
+void OverviewController::setHostDesktopGridWidth(int width)
+{
+    const int normalized = qMax(1, width);
+    if (m_hostDesktopGridWidth == normalized) {
+        return;
+    }
+    m_hostDesktopGridWidth = normalized;
+    Q_EMIT desktopLayoutChanged();
+}
+
+void OverviewController::setHostDesktopGridHeight(int height)
+{
+    const int normalized = qMax(1, height);
+    if (m_hostDesktopGridHeight == normalized) {
+        return;
+    }
+    m_hostDesktopGridHeight = normalized;
+    Q_EMIT desktopLayoutChanged();
+}
+
+void OverviewController::setHostCurrentDesktopIndex(int index)
+{
+    const int normalized = qMax(0, index);
+    if (m_hostCurrentDesktopIndex == normalized) {
+        return;
+    }
+    m_hostCurrentDesktopIndex = normalized;
+    Q_EMIT hostCurrentDesktopIndexChanged();
+}
+
+void OverviewController::setScreenLocked(bool locked)
+{
+    if (m_screenLocked == locked) {
+        return;
+    }
+    m_screenLocked = locked;
+    Q_EMIT screenLockedChanged();
+}
+
+int OverviewController::workspaceOrientation() const
+{
+    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceHorizontalWorkspaces) {
+        return OverviewConfig::Horizontal;
+    }
+    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceVerticalWorkspaces) {
+        return OverviewConfig::Vertical;
+    }
+    return (effectiveDesktopRows() > 1 && effectiveDesktopColumns() == 1)
+        ? OverviewConfig::Vertical
+        : OverviewConfig::Horizontal;
+}
+
+int OverviewController::systemDesktopGridColumns() const
+{
+    return qMax(1, m_hostDesktopGridWidth);
+}
+
+int OverviewController::systemDesktopGridRows() const
+{
+    return qMax(1, m_hostDesktopGridHeight);
+}
+
+int OverviewController::effectiveDesktopColumns() const
+{
+    switch (m_cfg.workspaceLayoutMode) {
+    case OverviewConfig::ForceHorizontalWorkspaces:
+        return qMax(1, m_hostDesktopCount);
+    case OverviewConfig::ForceVerticalWorkspaces:
+        return 1;
+    case OverviewConfig::FollowSystemDesktopGrid:
+    default:
+        return qMax(1, m_hostDesktopGridWidth);
+    }
+}
+
+int OverviewController::effectiveDesktopRows() const
+{
+    switch (m_cfg.workspaceLayoutMode) {
+    case OverviewConfig::ForceHorizontalWorkspaces:
+        return 1;
+    case OverviewConfig::ForceVerticalWorkspaces:
+        return qMax(1, m_hostDesktopCount);
+    case OverviewConfig::FollowSystemDesktopGrid:
+    default:
+        return qMax(1, m_hostDesktopGridHeight);
+    }
+}
+
+QPoint OverviewController::desktopGridCoordsByIndex(int index) const
+{
+    if (index < 0 || index >= m_hostDesktopCount) {
+        return QPoint(-1, -1);
+    }
+    switch (m_cfg.workspaceLayoutMode) {
+    case OverviewConfig::ForceHorizontalWorkspaces:
+        return QPoint(index, 0);
+    case OverviewConfig::ForceVerticalWorkspaces:
+        return QPoint(0, index);
+    case OverviewConfig::FollowSystemDesktopGrid:
+    default: {
+        const int cols = qMax(1, m_hostDesktopGridWidth);
+        return QPoint(index % cols, index / cols);
+    }
+    }
+}
+
+int OverviewController::desktopIndexInDirection(int fromIndex, int dx, int dy) const
+{
+    const int count = m_hostDesktopCount;
+    if (fromIndex < 0 || fromIndex >= count) {
+        return -1;
+    }
+    if (dx == 0 && dy == 0) {
+        return fromIndex;
+    }
+    if (count <= 1) {
+        return -1;
+    }
+
+    const bool wrap = m_wrapAroundDesktops;
+    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceHorizontalWorkspaces) {
+        if (dx == 0) {
+            return -1;
+        }
+        int target = fromIndex + dx;
+        if (wrap) {
+            target = ((target % count) + count) % count;
+            return (target == fromIndex) ? -1 : target;
+        }
+        return (target >= 0 && target < count) ? target : -1;
+    }
+    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceVerticalWorkspaces) {
+        if (dy == 0) {
+            return -1;
+        }
+        int target = fromIndex + dy;
+        if (wrap) {
+            target = ((target % count) + count) % count;
+            return (target == fromIndex) ? -1 : target;
+        }
+        return (target >= 0 && target < count) ? target : -1;
+    }
+
+    const int cols = qMax(1, m_hostDesktopGridWidth);
+    const int rows = qMax(1, m_hostDesktopGridHeight);
+    int col = fromIndex % cols;
+    int row = fromIndex / cols;
+    int targetCol = col + dx;
+    int targetRow = row + dy;
+
+    if (wrap) {
+        targetCol = ((targetCol % cols) + cols) % cols;
+        targetRow = ((targetRow % rows) + rows) % rows;
+    } else if (targetCol < 0 || targetCol >= cols || targetRow < 0 || targetRow >= rows) {
+        return -1;
+    }
+
+    const int target = targetRow * cols + targetCol;
+    if (target < 0 || target >= count || target == fromIndex) {
+        return -1;
+    }
+    return target;
+}
+
+int OverviewController::currentDesktopIndex() const
+{
+    return qBound(0, m_hostCurrentDesktopIndex, qMax(0, m_hostDesktopCount - 1));
+}
+
+int OverviewController::adjacentDesktopIndex(int baseIdx, int delta) const
+{
+    const int count = m_hostDesktopCount;
+    if (baseIdx < 0 || baseIdx >= count || count <= 1 || delta == 0) {
+        return -1;
+    }
+    int targetIdx = baseIdx + delta;
+    if (m_wrapAroundDesktops) {
+        targetIdx = ((targetIdx % count) + count) % count;
+        return (targetIdx == baseIdx) ? -1 : targetIdx;
+    }
+    return (targetIdx >= 0 && targetIdx < count) ? targetIdx : -1;
+}
+
+bool OverviewController::hasAdjacentDesktop(int delta) const
+{
+    return adjacentDesktopIndex(currentDesktopIndex(), delta) >= 0;
+}
+
+void OverviewController::setDesktopByIndex(int targetIdx)
+{
+    if (targetIdx < 0 || targetIdx >= m_hostDesktopCount) {
+        return;
+    }
+    if (currentDesktopIndex() == targetIdx) {
+        return;
+    }
+    Q_EMIT requestSwitchDesktopIndex(targetIdx);
+}
+
+OverviewController::SwipeTarget OverviewController::resolveSwipeTarget(OverviewConfig::SwipeAction action, bool *openedAppsDirectly) const
+{
+    if (openedAppsDirectly) {
+        *openedAppsDirectly = false;
+    }
+
+    const bool active = m_sceneVisible && m_overviewActive;
+    switch (action) {
+    case OverviewConfig::Disabled:
+        return SwipeTarget::None;
+    case OverviewConfig::StageAdvance:
+        if (!active) {
+            return SwipeTarget::OpenOverview;
+        }
+        return !m_appsMode ? SwipeTarget::OpenApps : SwipeTarget::None;
+    case OverviewConfig::StageRetreat:
+        if (!active) {
+            return SwipeTarget::None;
+        }
+        return m_appsMode ? SwipeTarget::CloseApps : SwipeTarget::CloseOverview;
+    case OverviewConfig::OverviewOpen:
+        return !active ? SwipeTarget::OpenOverview : SwipeTarget::None;
+    case OverviewConfig::OverviewClose:
+        return active ? SwipeTarget::CloseOverview : SwipeTarget::None;
+    case OverviewConfig::OverviewToggle:
+        return !active ? SwipeTarget::OpenOverview : SwipeTarget::CloseOverview;
+    case OverviewConfig::AppsOpen:
+        if (!active) {
+            if (openedAppsDirectly) {
+                *openedAppsDirectly = true;
+            }
+            return SwipeTarget::OpenOverview;
+        }
+        return !m_appsMode ? SwipeTarget::OpenApps : SwipeTarget::None;
+    case OverviewConfig::AppsClose:
+        if (active && m_appsMode) {
+            return m_appsOpenedDirectly ? SwipeTarget::CloseOverview : SwipeTarget::CloseApps;
+        }
+        return SwipeTarget::None;
+    case OverviewConfig::AppsToggle:
+        if (!active) {
+            if (openedAppsDirectly) {
+                *openedAppsDirectly = true;
+            }
+            return SwipeTarget::OpenOverview;
+        }
+        if (m_appsMode) {
+            return m_appsOpenedDirectly ? SwipeTarget::CloseOverview : SwipeTarget::CloseApps;
+        }
+        return SwipeTarget::OpenApps;
+    case OverviewConfig::NextDesktop:
+        return (active && m_appsMode) ? SwipeTarget::None : SwipeTarget::NextDesktop;
+    case OverviewConfig::PrevDesktop:
+        return (active && m_appsMode) ? SwipeTarget::None : SwipeTarget::PrevDesktop;
+    }
+    return SwipeTarget::None;
+}
+
+void OverviewController::setSearchText(const QString &text)
+{
+    if (m_searchText == text) {
+        return;
+    }
+    m_searchText = text;
+    m_appsModel->setFilterText(text);
+    Q_EMIT searchTextChanged();
+}
+
+void OverviewController::ensureRunning()
+{
+    m_shutdownTimer->stop();
+    if (!m_sceneVisible) {
+        loadSystemSettings();
+        if (!m_searchText.isEmpty()) {
+            setSearchText(QString());
+        }
+        m_sceneVisible = true;
+        Q_EMIT sceneVisibleChanged();
+    }
+}
+
+void OverviewController::resetSwipeTrackers()
+{
+    m_rawDirProgress = {0.0, 0.0, 0.0, 0.0};
+    m_lastRawByDir = {0.0, 0.0, 0.0, 0.0};
+    m_rawDirFingers = 0;
+    m_lastProgressEventTimer.invalidate();
+}
+
+void OverviewController::notifyDesktopChanged()
+{
+    s_lastSwipeDir = DirInvalid;
+    m_desktopTransitionTimer.restart();
+    // If an accidental micro-vertical swipe just locked right as KWin's native horizontal
+    // switcher changed desktops, abort it cleanly before it jitters Overview/App Grid.
+    if ((m_swipeTarget == SwipeTarget::OpenApps
+         || m_swipeTarget == SwipeTarget::CloseApps
+         || m_swipeTarget == SwipeTarget::CloseOverview
+         || m_swipeTarget == SwipeTarget::OpenOverview)
+        && m_swipePeakMapped < 0.22) {
+        m_swipeEndTimer->stop();
+        finishSwipe(false);
+    } else if (m_swipeTarget == SwipeTarget::None) {
+        resetSwipeTrackers();
+    }
+}
+
+void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProgress)
+{
+    if (m_screenLocked) {
+        return;
+    }
+
+    const int dirIdx = directionIndex(dir);
+    if (dirIdx < 0) {
+        return;
+    }
+
+    const auto action = static_cast<OverviewConfig::SwipeAction>(configuredSwipeAction(fingers, dir));
+    if (action == OverviewConfig::Disabled) {
+        return;
+    }
+
+    // Recover automatically if KWin dropped the 0.0 cancel on a previous gesture and started a new one
+    if (m_swipeTarget != SwipeTarget::None
+        && (fingers != m_activeSwipeFingers || dir != m_activeSwipeDir)
+        && rawProgress > 0.0001
+        && rawProgress < 0.20
+        && m_lastProgressEventTimer.isValid()
+        && m_lastProgressEventTimer.elapsed() > 240) {
+        m_swipeEndTimer->stop();
+        finishSwipe(false);
+    }
+
+    if (rawProgress <= 0.0001) {
+        if (m_rawDirFingers == fingers) {
+            m_rawDirProgress[dirIdx] = 0.0;
+            m_lastRawByDir[dirIdx] = 0.0;
+        }
+        if (m_swipeTarget != SwipeTarget::None) {
+            if (fingers == m_activeSwipeFingers && dir == m_activeSwipeDir) {
+                m_swipeEndTimer->stop();
+                finishSwipe(false);
+            }
+        } else if (m_rawDirProgress[0] <= 0.0001
+                   && m_rawDirProgress[1] <= 0.0001
+                   && m_rawDirProgress[2] <= 0.0001
+                   && m_rawDirProgress[3] <= 0.0001) {
+            resetSwipeTrackers();
+            m_swipeStartDesktopIndex = -1;
+        }
+        return;
+    }
+
+    if (m_swipeTarget != SwipeTarget::None && (fingers != m_activeSwipeFingers || dir != m_activeSwipeDir)) {
+        return;
+    }
+
+    bool justStartedTouch = false;
+    bool justLocked = false;
+    qreal winningRaw = rawProgress;
+
+    if (m_swipeTarget == SwipeTarget::None) {
+        if (resolveSwipeTarget(action) == SwipeTarget::None) {
+            if (m_rawDirFingers == fingers) {
+                m_rawDirProgress[dirIdx] = 0.0;
+                m_lastRawByDir[dirIdx] = rawProgress;
+            }
+            return;
+        }
+
+        const bool isVerticalCandidate = (dir == DirUp || dir == DirDown);
+        if (isVerticalCandidate && m_sceneVisible && m_overviewActive && m_carouselAnimating) {
+            resetSwipeTrackers();
+            return;
+        }
+
+        if (m_swipeCooldownTimer.isValid()
+            && m_swipeCooldownTimer.elapsed() < m_cfg.swipeCooldownMs
+            && dir == s_lastSwipeDir) {
+            resetSwipeTrackers();
+            return;
+        }
+
+        justStartedTouch = (m_rawDirFingers != fingers)
+            || (m_lastProgressEventTimer.isValid() && m_lastProgressEventTimer.elapsed() > 250)
+            || (rawProgress < m_lastRawByDir[dirIdx] - 0.08);
+        if (justStartedTouch) {
+            m_rawDirProgress = {0.0, 0.0, 0.0, 0.0};
+            m_lastRawByDir = {0.0, 0.0, 0.0, 0.0};
+            m_swipeStartDesktopIndex = currentDesktopIndex();
+            m_swipeLockBaseline = 0.0;
+            m_swipeLastRaw = 0.0;
+            m_swipeLastMapped = 0.0;
+            m_swipePeakMapped = 0.0;
+            m_swipeVelocity = 0.0;
+            m_swipeSampleTimer.restart();
+            m_swipeGestureDurationTimer.restart();
+        }
+        m_rawDirFingers = fingers;
+        m_rawDirProgress[dirIdx] = rawProgress;
+        m_lastRawByDir[dirIdx] = rawProgress;
+        m_lastProgressEventTimer.restart();
+
+        const auto canResolveDir = [this, fingers](int d) {
+            const auto act = static_cast<OverviewConfig::SwipeAction>(configuredSwipeAction(fingers, d));
+            return act != OverviewConfig::Disabled && resolveSwipeTarget(act) != SwipeTarget::None;
+        };
+
+        const qreal vMag = qMax(canResolveDir(DirUp) ? m_rawDirProgress[0] : 0.0,
+                                canResolveDir(DirDown) ? m_rawDirProgress[1] : 0.0);
+        const qreal hMag = qMax(canResolveDir(DirLeft) ? m_rawDirProgress[2] : 0.0,
+                                canResolveDir(DirRight) ? m_rawDirProgress[3] : 0.0);
+        const qreal maxMag = qMax(vMag, hMag);
+        const qreal lockThreshold = qMax<qreal>(0.015, m_cfg.swipeDeadzone);
+        if (maxMag < lockThreshold) {
+            return;
+        }
+
+        const bool hasVertical = canResolveDir(DirUp) || canResolveDir(DirDown);
+        const bool hasHorizontal = canResolveDir(DirLeft) || canResolveDir(DirRight);
+
+        const qreal upVal = canResolveDir(DirUp) ? m_rawDirProgress[0] : -1.0;
+        const qreal downVal = canResolveDir(DirDown) ? m_rawDirProgress[1] : -1.0;
+        const qreal leftVal = canResolveDir(DirLeft) ? m_rawDirProgress[2] : -1.0;
+        const qreal rightVal = canResolveDir(DirRight) ? m_rawDirProgress[3] : -1.0;
+
+        const int vertDir = (upVal >= downVal) ? DirUp : DirDown;
+        const int horizDir = (leftVal >= rightVal) ? DirLeft : DirRight;
+
+        int winningDir = DirInvalid;
+        if (hasVertical && hasHorizontal) {
+            if (vMag >= hMag * 1.05) {
+                winningDir = vertDir;
+            } else if (hMag >= vMag * 1.05) {
+                winningDir = horizDir;
+            } else if (maxMag >= lockThreshold + 0.02) {
+                winningDir = (vMag >= hMag) ? vertDir : horizDir;
+            } else {
+                return;
+            }
+        } else if (hasVertical) {
+            winningDir = vertDir;
+        } else if (hasHorizontal) {
+            winningDir = horizDir;
+        } else {
+            return;
+        }
+
+        const auto winningAction = static_cast<OverviewConfig::SwipeAction>(configuredSwipeAction(fingers, winningDir));
+        bool openedAppsDirectly = false;
+        const SwipeTarget target = resolveSwipeTarget(winningAction, &openedAppsDirectly);
+        if (target == SwipeTarget::None) {
+            return;
+        }
+
+        const int winningIdx = directionIndex(winningDir);
+        justLocked = true;
+        winningRaw = (winningIdx >= 0) ? m_rawDirProgress[winningIdx] : rawProgress;
+        m_swipeLockBaseline = qBound<qreal>(0.0, winningRaw, 0.45);
+
+        m_swipeTarget = target;
+        m_activeSwipeFingers = fingers;
+        m_activeSwipeDir = winningDir;
+        s_lastSwipeDir = winningDir;
+        m_desktopSwipeInOverview = false;
+
+        if (openedAppsDirectly) {
+            m_appsOpenedDirectly = true;
+            if (!m_appsMode) {
+                m_appsMode = true;
+                Q_EMIT appsModeChanged();
+            }
+            setAppsFactor(1.0);
+        }
+
+        switch (m_swipeTarget) {
+        case SwipeTarget::OpenOverview:
+            setOverviewFactor(0.0);
+            setGestureFlags(true, false);
+            ensureRunning();
+            break;
+        case SwipeTarget::CloseOverview:
+            setGestureFlags(true, false);
+            break;
+        case SwipeTarget::OpenApps:
+        case SwipeTarget::CloseApps:
+            setGestureFlags(false, true);
+            break;
+        case SwipeTarget::NextDesktop:
+        case SwipeTarget::PrevDesktop:
+            if (m_swipeStartDesktopIndex < 0) {
+                m_swipeStartDesktopIndex = currentDesktopIndex();
+            }
+            if (m_sceneVisible && m_overviewActive && !m_appsMode) {
+                m_desktopSwipeInOverview = true;
+                setDesktopGesture(true, 0.0);
+            }
+            break;
+        case SwipeTarget::None:
+            break;
+        }
+    }
+
+    const qreal activeRaw = justLocked ? winningRaw : rawProgress;
+    m_lastRawByDir[dirIdx] = rawProgress;
+    m_lastProgressEventTimer.restart();
+
+    const qreal adjustedRaw = qMax<qreal>(0.0, activeRaw - m_swipeLockBaseline);
+    const qreal remainingSpan = qBound<qreal>(0.35, 1.0 - m_swipeLockBaseline, 1.0);
+    const qreal effectiveGain = m_cfg.swipeGain / remainingSpan;
+    const qreal mapped = qBound<qreal>(0.0, adjustedRaw * effectiveGain, 1.0);
+
+    if (justLocked) {
+        m_swipeSampleTimer.restart();
+        m_swipeVelocity = 0.0;
+    } else if (!justStartedTouch) {
+        const qint64 dtMs = m_swipeSampleTimer.restart();
+        if (dtMs > 0 && dtMs < 250) {
+            const qreal instVel = (mapped - m_swipeLastMapped) / (static_cast<qreal>(dtMs) / 1000.0);
+            m_swipeVelocity = m_swipeVelocity * 0.45 + instVel * 0.55;
+        }
+    }
+    m_swipeLastRaw = activeRaw;
+    m_swipeLastMapped = mapped;
+    m_swipePeakMapped = qMax(m_swipePeakMapped, mapped);
+
+    switch (m_swipeTarget) {
+    case SwipeTarget::OpenOverview:
+        setOverviewFactor(mapped);
+        break;
+    case SwipeTarget::OpenApps:
+        setAppsFactor(mapped);
+        break;
+    case SwipeTarget::CloseApps:
+        setAppsFactor(1.0 - mapped);
+        break;
+    case SwipeTarget::CloseOverview:
+        setOverviewFactor(1.0 - mapped);
+        break;
+    case SwipeTarget::NextDesktop:
+        if (m_desktopSwipeInOverview) {
+            if (m_swipeStartDesktopIndex >= 0 && currentDesktopIndex() != m_swipeStartDesktopIndex) {
+                setDesktopGesture(false, 0.0);
+            } else {
+                const qreal offset = hasAdjacentDesktop(1) ? mapped : (0.18 * mapped);
+                setDesktopGesture(true, offset);
+            }
+        }
+        break;
+    case SwipeTarget::PrevDesktop:
+        if (m_desktopSwipeInOverview) {
+            if (m_swipeStartDesktopIndex >= 0 && currentDesktopIndex() != m_swipeStartDesktopIndex) {
+                setDesktopGesture(false, 0.0);
+            } else {
+                const qreal offset = hasAdjacentDesktop(-1) ? -mapped : (-0.18 * mapped);
+                setDesktopGesture(true, offset);
+            }
+        }
+        break;
+    case SwipeTarget::None:
+        break;
+    }
+
+    m_swipeEndTimer->start();
+}
+
+void OverviewController::handleSwipeActivated(int fingers, int dir)
+{
+    const int dirIdx = directionIndex(dir);
+    if (m_swipeTarget != SwipeTarget::None) {
+        if (fingers == m_activeSwipeFingers && dir == m_activeSwipeDir) {
+            m_swipeEndTimer->stop();
+            finishSwipe(true);
+            return;
+        }
+        if (m_rawDirFingers == fingers && dirIdx >= 0) {
+            m_rawDirProgress[dirIdx] = 0.0;
+            m_lastRawByDir[dirIdx] = 0.0;
+        }
+        return;
+    }
+
+    if (m_rawDirFingers == fingers && dirIdx >= 0) {
+        m_rawDirProgress[dirIdx] = 0.0;
+        m_lastRawByDir[dirIdx] = 0.0;
+    }
+}
+
+void OverviewController::handleSwipeCancelled(int fingers, int dir)
+{
+    const int dirIdx = directionIndex(dir);
+    if (m_swipeTarget != SwipeTarget::None) {
+        if (fingers == m_activeSwipeFingers && dir == m_activeSwipeDir) {
+            m_swipeEndTimer->stop();
+            finishSwipe(false);
+            return;
+        }
+    }
+    if (m_rawDirFingers == fingers && dirIdx >= 0) {
+        m_rawDirProgress[dirIdx] = 0.0;
+        m_lastRawByDir[dirIdx] = 0.0;
+    }
+}
+
+void OverviewController::finishSwipe(bool forcedCommit)
+{
+    const SwipeTarget target = m_swipeTarget;
+    const bool desktopInOverview = m_desktopSwipeInOverview;
+    const int startDesktopIdx = m_swipeStartDesktopIndex;
+    const bool quickFlick = m_swipeGestureDurationTimer.isValid()
+                            && m_swipeGestureDurationTimer.elapsed() < 240
+                            && m_swipePeakMapped >= 0.08;
+    const bool reverseCancel = !forcedCommit && (m_swipeVelocity < -0.25);
+    const bool commit = forcedCommit
+                        || (!reverseCancel
+                            && ((m_swipeLastMapped >= m_cfg.swipeCommitThreshold)
+                                || (m_swipeVelocity >= m_cfg.swipeVelocityThreshold && m_swipePeakMapped >= 0.05)
+                                || (quickFlick && m_swipeLastMapped >= m_swipePeakMapped * 0.75)));
+
+    m_swipeTarget = SwipeTarget::None;
+    m_activeSwipeFingers = 0;
+    m_activeSwipeDir = DirInvalid;
+    m_desktopSwipeInOverview = false;
+    m_swipeStartDesktopIndex = -1;
+    m_swipeLockBaseline = 0.0;
+    resetSwipeTrackers();
+    m_swipeSampleTimer.invalidate();
+    m_swipeGestureDurationTimer.invalidate();
+    m_swipeLastRaw = 0.0;
+    m_swipeLastMapped = 0.0;
+    m_swipePeakMapped = 0.0;
+    m_swipeVelocity = 0.0;
+    m_swipeCooldownTimer.restart();
+
+    setGestureFlags(false, false);
+
+    switch (target) {
+    case SwipeTarget::OpenOverview:
+        if (commit) {
+            activate();
+        } else {
+            deactivate();
+        }
+        break;
+    case SwipeTarget::OpenApps:
+        if (commit) {
+            openAppsMode();
+        } else {
+            closeAppsMode();
+        }
+        break;
+    case SwipeTarget::CloseApps:
+        if (commit) {
+            closeAppsMode();
+        } else {
+            openAppsMode();
+        }
+        break;
+    case SwipeTarget::CloseOverview:
+        if (commit) {
+            deactivate();
+        } else {
+            activate();
+        }
+        break;
+    case SwipeTarget::NextDesktop:
+    case SwipeTarget::PrevDesktop: {
+        const int delta = (target == SwipeTarget::NextDesktop) ? 1 : -1;
+        if (commit
+            && (startDesktopIdx < 0 || currentDesktopIndex() == startDesktopIdx)
+            && (!m_lastDesktopSwitchTimer.isValid()
+                || m_lastDesktopSwitchTimer.elapsed() >= qMax(240, m_cfg.swipeCooldownMs))) {
+            const int baseIdx = (startDesktopIdx >= 0) ? startDesktopIdx : currentDesktopIndex();
+            const int targetIdx = adjacentDesktopIndex(baseIdx, delta);
+            if (targetIdx >= 0) {
+                setDesktopByIndex(targetIdx);
+                m_lastDesktopSwitchTimer.restart();
+            }
+        }
+        if (desktopInOverview) {
+            setDesktopGesture(false, 0.0);
+        }
+        break;
+    }
+    case SwipeTarget::None:
+        break;
+    }
+}
+
+void OverviewController::activate()
+{
+    if (m_screenLocked) {
+        return;
+    }
+    resetSwipeTrackers();
+    ensureRunning();
+    if (!m_overviewActive) {
+        m_overviewActive = true;
+        Q_EMIT overviewActiveChanged();
+    }
+    setOverviewFactor(1.0);
+}
+
+void OverviewController::deactivate()
+{
+    setWindowDragActive(false);
+    m_appsOpenedDirectly = false;
+    setFolderOpen(false);
+    resetSwipeTrackers();
+    if (m_appsMode) {
+        m_appsMode = false;
+        Q_EMIT appsModeChanged();
+    }
+    setAppsFactor(0.0);
+
+    if (m_overviewActive) {
+        m_overviewActive = false;
+        Q_EMIT overviewActiveChanged();
+    }
+    setOverviewFactor(0.0);
+
+    // Defer hiding SceneEffect asynchronously so QuickSceneView is never
+    // destroyed synchronously inside a QML TapHandler/MouseArea callback.
+    if (m_sceneVisible && !m_shutdownTimer->isActive()) {
+        m_shutdownTimer->start(qMax(16, m_animationDuration + 25));
+    }
+}
+
+void OverviewController::realDeactivate()
+{
+    setWindowDragActive(false);
+    m_dockClickTimer.invalidate();
+    m_metaNumberTimer.invalidate();
+    m_swipeEndTimer->stop();
+    m_swipeTarget = SwipeTarget::None;
+    m_activeSwipeFingers = 0;
+    m_activeSwipeDir = DirInvalid;
+    m_desktopSwipeInOverview = false;
+    m_swipeStartDesktopIndex = -1;
+    m_swipeLockBaseline = 0.0;
+    resetSwipeTrackers();
+    m_swipeSampleTimer.invalidate();
+    m_swipeGestureDurationTimer.invalidate();
+    setGestureFlags(false, false);
+    setDesktopGesture(false, 0.0);
+    if (m_carouselAnimating) {
+        m_carouselAnimating = false;
+        Q_EMIT carouselAnimatingChanged();
+    }
+
+    if (m_overviewActive) {
+        m_overviewActive = false;
+        Q_EMIT overviewActiveChanged();
+    }
+    if (m_appsMode) {
+        m_appsMode = false;
+        Q_EMIT appsModeChanged();
+    }
+    m_appsOpenedDirectly = false;
+    setFolderOpen(false);
+    setOverviewFactor(0.0);
+    setAppsFactor(0.0);
+    setSearchText(QString());
+
+    if (m_sceneVisible) {
+        m_sceneVisible = false;
+        Q_EMIT sceneVisibleChanged();
+    }
+}
+
+void OverviewController::toggle()
+{
+    if (!m_sceneVisible || m_shutdownTimer->isActive() || !m_overviewActive) {
+        activate();
+    } else {
+        deactivate();
+    }
+}
+
+void OverviewController::handleMetaToggle()
+{
+    const bool rapidTap = m_metaTapTimer.isValid() && m_metaTapTimer.elapsed() < m_doubleTapThresholdMs;
+    m_metaTapTimer.restart();
+
+    if (!m_sceneVisible || m_shutdownTimer->isActive() || !m_overviewActive) {
+        m_appsOpenedDirectly = false;
+        if (m_appsMode) {
+            m_appsMode = false;
+            Q_EMIT appsModeChanged();
+        }
+        setAppsFactor(0.0);
+        activate();
+    } else if (!m_appsMode && m_cfg.doubleTapMetaApps && rapidTap) {
+        m_metaTapTimer.invalidate();
+        m_appsOpenedDirectly = false;
+        openAppsMode();
+    } else {
+        m_metaTapTimer.invalidate();
+        deactivate();
+    }
+}
+
+void OverviewController::handleAppsShortcut()
+{
+    m_dockClickTimer.invalidate();
+    m_metaNumberTimer.invalidate();
+    if (!m_sceneVisible || !m_overviewActive) {
+        m_appsOpenedDirectly = true;
+        if (!m_appsMode) {
+            m_appsMode = true;
+            Q_EMIT appsModeChanged();
+        }
+        setAppsFactor(1.0);
+        activate();
+    } else {
+        m_appsOpenedDirectly = false;
+        toggleAppsMode();
+    }
+}
+
+void OverviewController::openAppsMode()
+{
+    resetSwipeTrackers();
+    if (!m_sceneVisible || !m_overviewActive) {
+        if (!m_appsMode) {
+            m_appsMode = true;
+            Q_EMIT appsModeChanged();
+        }
+        setAppsFactor(1.0);
+        activate();
+        return;
+    }
+    m_appsOpenedDirectly = false;
+    if (!m_appsMode) {
+        m_appsMode = true;
+        Q_EMIT appsModeChanged();
+    }
+    setAppsFactor(1.0);
+}
+
+void OverviewController::closeAppsMode()
+{
+    m_appsOpenedDirectly = false;
+    setFolderOpen(false);
+    resetSwipeTrackers();
+    if (m_appsMode) {
+        m_appsMode = false;
+        Q_EMIT appsModeChanged();
+    }
+    setAppsFactor(0.0);
+}
+
+void OverviewController::toggleAppsMode()
+{
+    if (m_appsMode) {
+        closeAppsMode();
+    } else {
+        openAppsMode();
+    }
+}
+
+void OverviewController::launchApp(int row)
+{
+    if (m_appsModel->launchAt(row)) {
+        if (m_cfg.closeOnAppGridClick) {
+            deactivate();
+        } else if (!m_searchText.isEmpty()) {
+            setSearchText(QString());
+        }
+    }
+}
+
+void OverviewController::launchAppId(const QString &appId)
+{
+    if (m_appsModel->launchAppById(appId)) {
+        if (m_cfg.closeOnAppGridClick) {
+            deactivate();
+        } else if (!m_searchText.isEmpty()) {
+            setSearchText(QString());
+        }
+    }
+}
+
+bool OverviewController::handleEscapeKey()
+{
+    if (!m_sceneVisible || !m_overviewActive) {
+        return false;
+    }
+    if (!m_searchText.isEmpty()) {
+        setSearchText(QString());
+    } else if (m_folderOpen) {
+        setFolderOpen(false);
+    } else if (m_appsMode && !m_appsOpenedDirectly) {
+        closeAppsMode();
+    } else {
+        deactivate();
+    }
+    return true;
+}
+
+bool OverviewController::handleMetaNumberKey(int number)
+{
+    if (number < 1 || number > 9 || !m_sceneVisible || !m_overviewActive) {
+        return false;
+    }
+    m_metaNumberTimer.restart();
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.kde.kglobalaccel"),
+        QStringLiteral("/component/plasmashell"),
+        QStringLiteral("org.kde.kglobalaccel.Component"),
+        QStringLiteral("invokeShortcut"));
+    msg << QStringLiteral("activate task manager entry %1").arg(number);
+    QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
+    return true;
+}
+
+void OverviewController::handlePlasmaGlobalShortcutPressed(const QString &componentUnique,
+                                                             const QString &shortcutUnique,
+                                                             qlonglong timestamp)
+{
+    Q_UNUSED(componentUnique)
+    Q_UNUSED(timestamp)
+    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
+        return;
+    }
+    if (shortcutUnique.startsWith(QStringLiteral("activate task manager entry "))
+        || shortcutUnique == QStringLiteral("activate next task manager entry")
+        || shortcutUnique == QStringLiteral("activate previous task manager entry")) {
+        m_metaNumberTimer.restart();
+    }
+}
+
+bool OverviewController::consumeTaskActivationCloseTrigger(qint64 maxElapsedMs, bool *outTriggered)
+{
+    const bool dockTriggered = m_dockClickTimer.isValid() && m_dockClickTimer.elapsed() < maxElapsedMs;
+    const bool metaTriggered = m_metaNumberTimer.isValid() && m_metaNumberTimer.elapsed() < maxElapsedMs;
+    if (!dockTriggered && !metaTriggered) {
+        if (outTriggered) {
+            *outTriggered = false;
+        }
+        return false;
+    }
+    if (outTriggered) {
+        *outTriggered = true;
+    }
+    m_dockClickTimer.invalidate();
+    m_metaNumberTimer.invalidate();
+    if (dockTriggered && metaTriggered) {
+        return m_cfg.closeOnDockClick || m_cfg.closeOnMetaNumber;
+    }
+    return dockTriggered ? m_cfg.closeOnDockClick : m_cfg.closeOnMetaNumber;
+}
+
+void OverviewController::notifyNormalWindowActivated()
+{
+    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
+        return;
+    }
+    if (consumeTaskActivationCloseTrigger(5000)) {
+        deactivate();
+    }
+}
+
+bool OverviewController::consumeMetaOrDockMinimizeTrigger()
+{
+    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
+        return false;
+    }
+    bool triggered = false;
+    const bool shouldClose = consumeTaskActivationCloseTrigger(800, &triggered);
+    if (shouldClose) {
+        deactivate();
+    }
+    return triggered;
+}
+
+bool OverviewController::onWorkspaceWindowActivated(bool isMinimized)
+{
+    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
+        return false;
+    }
+    bool triggered = false;
+    const qint64 windowMs = isMinimized ? 800 : 5000;
+    const bool shouldClose = consumeTaskActivationCloseTrigger(windowMs, &triggered);
+    return shouldClose;
+}
