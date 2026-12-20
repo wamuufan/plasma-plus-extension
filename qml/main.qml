@@ -6,10 +6,128 @@ import org.plasmaplus.private 1.0
 KWinComponents.SceneEffect {
     id: effect
 
-    visible: ctrl.sceneVisible
+    // Expose gesture properties expected by KWin's WindowHeapDelegate.qml.
+    readonly property bool gestureInProgress: ctrl.gestureInProgress
+    readonly property real partialActivationFactor: ctrl.partialActivationFactor
+    property int startRetryCount: 0
+
+    function resetControllerAfterExternalStop() {
+        if (ctrl.forceResetState !== undefined) {
+            ctrl.forceResetState()
+        } else {
+            ctrl.deactivate()
+        }
+    }
+
+    function isLockScreenWindow(win) {
+        return Boolean(win && (win.lockScreen === true
+                               || win.resourceClass === "kscreenlocker_greet"
+                               || win.resourceName === "kscreenlocker_greet"))
+    }
+
+    function hasActiveLockScreenWindow() {
+        if (KWinComponents.Workspace.screenLocked === true) {
+            return true
+        }
+        const wins = KWinComponents.Workspace.windows || []
+        for (let i = 0; i < wins.length; ++i) {
+            if (isLockScreenWindow(wins[i])) {
+                return true
+            }
+        }
+        return false
+    }
+
+    function syncLockScreenState(forceDismiss) {
+        const lockedNow = hasActiveLockScreenWindow()
+        ctrl.screenLocked = lockedNow
+        if (lockedNow || forceDismiss === true) {
+            effectStartRetryTimer.stop()
+            effect.startRetryCount = 0
+            if (effect.visible) {
+                effect.visible = false
+            }
+            if (ctrl.sceneVisible) {
+                effect.resetControllerAfterExternalStop()
+            }
+        }
+    }
+
+    function syncEffectVisibility() {
+        if (ctrl.sceneVisible) {
+            if (ctrl.screenLocked || effect.hasActiveLockScreenWindow()) {
+                effect.syncLockScreenState(true)
+                return
+            }
+            if (!effect.visible) {
+                effect.visible = true
+            }
+            if (!effect.visible) {
+                if (!effectStartRetryTimer.running) {
+                    effect.startRetryCount = 0
+                    effectStartRetryTimer.start()
+                }
+            } else {
+                effectStartRetryTimer.stop()
+                effect.startRetryCount = 0
+            }
+        } else {
+            effectStartRetryTimer.stop()
+            effect.startRetryCount = 0
+            if (effect.visible) {
+                effect.visible = false
+            }
+        }
+    }
+
+    onVisibleChanged: {
+        if (effect.visible) {
+            effectStartRetryTimer.stop()
+            effect.startRetryCount = 0
+            if (!ctrl.sceneVisible) {
+                effect.visible = false
+            }
+        } else {
+            if (ctrl.sceneVisible && !effectStartRetryTimer.running) {
+                effect.resetControllerAfterExternalStop()
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        effect.syncLockScreenState(false)
+        effect.syncEffectVisibility()
+    }
+
+    Timer {
+        id: effectStartRetryTimer
+        interval: 45
+        repeat: true
+        onTriggered: {
+            if (!ctrl.sceneVisible || effect.visible) {
+                stop()
+                effect.startRetryCount = 0
+                return
+            }
+            effect.startRetryCount += 1
+            effect.visible = true
+            if (effect.visible) {
+                stop()
+                effect.startRetryCount = 0
+                return
+            }
+            if (effect.startRetryCount >= 6) {
+                stop()
+                effect.startRetryCount = 0
+                effect.resetControllerAfterExternalStop()
+            }
+        }
+    }
 
     OverviewController {
         id: ctrl
+
+        onSceneVisibleChanged: effect.syncEffectVisibility()
 
         hostDesktopCount: (KWinComponents.Workspace.desktops || []).length
         hostDesktopGridWidth: KWinComponents.Workspace.desktopGridWidth || 1
@@ -24,7 +142,6 @@ KWinComponents.SceneEffect {
             }
             return 0
         }
-        screenLocked: KWinComponents.Workspace.screenLocked === true
 
         onRequestSwitchDesktopIndex: function(targetIdx) {
             const list = KWinComponents.Workspace.desktops || []
@@ -78,11 +195,25 @@ KWinComponents.SceneEffect {
         }
 
         function onWindowActivated(win) {
+            if (effect.isLockScreenWindow(win)) {
+                effect.syncLockScreenState(true)
+                return
+            }
             handleWorkspaceWindowEvent(win)
         }
 
         function onWindowAdded(win) {
+            if (effect.isLockScreenWindow(win)) {
+                effect.syncLockScreenState(true)
+                return
+            }
             handleWorkspaceWindowEvent(win)
+        }
+
+        function onWindowRemoved(win) {
+            if (effect.isLockScreenWindow(win) || ctrl.screenLocked) {
+                effect.syncLockScreenState(false)
+            }
         }
     }
 

@@ -432,23 +432,46 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=brand.env
 source "${SCRIPT_DIR}/brand.env"
 
+canonicalize_dir() {
+    local dir="$1"
+    if [[ -z "${dir}" ]]; then
+        return 0
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -- "${dir}" 2>/dev/null || printf '%s\n' "${dir}"
+    elif command -v readlink >/dev/null 2>&1; then
+        readlink -f -- "${dir}" 2>/dev/null || printf '%s\n' "${dir}"
+    elif [[ -d "${dir}" ]]; then
+        (cd -P -- "${dir}" && pwd -P) 2>/dev/null || printf '%s\n' "${dir}"
+    else
+        printf '%s\n' "${dir}"
+    fi
+}
+
 SYS_QT_PLUGINS=""
-for qt_plug_cand in "/usr/lib64/qt6/plugins" "/usr/lib/x86_64-linux-gnu/qt6/plugins" "/usr/lib/qt6/plugins"; do
-    if [[ -d "${qt_plug_cand}" ]]; then
-        SYS_QT_PLUGINS="${qt_plug_cand}"
-        break
+if command -v qtpaths6 >/dev/null 2>&1; then
+    SYS_QT_PLUGINS="$(qtpaths6 --plugin-dir 2>/dev/null || true)"
+    if [[ -z "${SYS_QT_PLUGINS}" ]]; then
+        SYS_QT_PLUGINS="$(qtpaths6 --query QT_INSTALL_PLUGINS 2>/dev/null || true)"
     fi
-done
+elif command -v qtpaths >/dev/null 2>&1; then
+    SYS_QT_PLUGINS="$(qtpaths --plugin-dir 2>/dev/null || true)"
+    if [[ -z "${SYS_QT_PLUGINS}" ]]; then
+        SYS_QT_PLUGINS="$(qtpaths --query QT_INSTALL_PLUGINS 2>/dev/null || true)"
+    fi
+fi
 if [[ -z "${SYS_QT_PLUGINS}" ]]; then
-    if command -v qtpaths6 >/dev/null 2>&1; then
-        SYS_QT_PLUGINS="$(qtpaths6 --plugin-dir 2>/dev/null || true)"
-    elif command -v qtpaths >/dev/null 2>&1; then
-        SYS_QT_PLUGINS="$(qtpaths --plugin-dir 2>/dev/null || true)"
-    fi
+    for qt_plug_cand in "/usr/lib64/qt6/plugins" "/usr/lib/x86_64-linux-gnu/qt6/plugins" "/usr/lib/qt6/plugins"; do
+        if [[ -d "${qt_plug_cand}" ]]; then
+            SYS_QT_PLUGINS="${qt_plug_cand}"
+            break
+        fi
+    done
 fi
 if [[ -z "${SYS_QT_PLUGINS}" ]]; then
     SYS_QT_PLUGINS="/usr/lib/qt6/plugins"
 fi
+SYS_QT_PLUGINS="$(canonicalize_dir "${SYS_QT_PLUGINS}")"
 
 if [[ "${SYS_QT_PLUGINS}" == "/usr/lib64/qt6/plugins" ]]; then
     USER_QT_PLUGINS="${HOME}/.local/lib64/qt6/plugins"

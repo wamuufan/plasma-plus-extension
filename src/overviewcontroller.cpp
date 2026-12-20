@@ -5,6 +5,9 @@
 #include <KSharedConfig>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QGuiApplication>
 #include <QStyleHints>
 
@@ -62,6 +65,45 @@ OverviewController::OverviewController(QObject *parent)
         QStringLiteral("ReloadRequested"),
         this,
         SLOT(reloadConfiguration()));
+
+    QDBusConnection::sessionBus().connect(
+        QStringLiteral("org.kde.kglobalaccel"),
+        QStringLiteral("/component/ksmserver"),
+        QStringLiteral("org.kde.kglobalaccel.Component"),
+        QStringLiteral("globalShortcutPressed"),
+        this,
+        SLOT(handleKsmserverGlobalShortcutPressed(QString,QString,qlonglong)));
+
+    QDBusConnection::sessionBus().connect(
+        QString(),
+        QStringLiteral("/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("ActiveChanged"),
+        this,
+        SLOT(handleScreenSaverActiveChanged(bool)));
+
+    QDBusConnection::sessionBus().connect(
+        QString(),
+        QStringLiteral("/ScreenSaver"),
+        QStringLiteral("org.kde.screensaver"),
+        QStringLiteral("AboutToLock"),
+        this,
+        SLOT(handleScreenSaverAboutToLock()));
+
+    QDBusMessage getActiveMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("GetActive"));
+    QDBusPendingCallWatcher *lockStateWatcher = new QDBusPendingCallWatcher(
+        QDBusConnection::sessionBus().asyncCall(getActiveMsg), this);
+    connect(lockStateWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<bool> reply = *watcher;
+        if (reply.isValid() && reply.value()) {
+            handleScreenSaverActiveChanged(true);
+        }
+    });
 }
 
 OverviewController::~OverviewController() = default;
@@ -290,11 +332,21 @@ void OverviewController::setHostCurrentDesktopIndex(int index)
 
 void OverviewController::setScreenLocked(bool locked)
 {
-    if (m_screenLocked == locked) {
-        return;
+    const bool wasLocked = screenLocked();
+    if (locked) {
+        m_screenLocked = true;
+        dismissIfLockedOrLocking();
+    } else {
+        if (m_screenLocked) {
+            // Lock-screen window just closed after unlock; clear D-Bus state as well
+            // so a missed intra-process signal can never leave screenLocked() stuck true.
+            m_dbusScreenLocked = false;
+        }
+        m_screenLocked = false;
     }
-    m_screenLocked = locked;
-    Q_EMIT screenLockedChanged();
+    if (screenLocked() != wasLocked) {
+        Q_EMIT screenLockedChanged();
+    }
 }
 
 int OverviewController::workspaceOrientation() const
@@ -566,7 +618,7 @@ void OverviewController::notifyDesktopChanged()
 
 void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProgress)
 {
-    if (m_screenLocked) {
+    if (screenLocked()) {
         return;
     }
 
@@ -949,7 +1001,7 @@ void OverviewController::finishSwipe(bool forcedCommit)
 
 void OverviewController::activate()
 {
-    if (m_screenLocked) {
+    if (screenLocked()) {
         return;
     }
     resetSwipeTrackers();
@@ -983,6 +1035,21 @@ void OverviewController::deactivate()
     // destroyed synchronously inside a QML TapHandler/MouseArea callback.
     if (m_sceneVisible && !m_shutdownTimer->isActive()) {
         m_shutdownTimer->start(qMax(16, m_animationDuration + 25));
+    }
+}
+
+void OverviewController::forceResetState()
+{
+    // Synchronously clear desynchronized state when SceneEffect fails to start
+    // or is stopped externally by KWin.
+    m_shutdownTimer->stop();
+    realDeactivate();
+}
+
+void OverviewController::dismissIfLockedOrLocking()
+{
+    if (m_sceneVisible || m_overviewActive || m_appsMode || m_swipeTarget != SwipeTarget::None || m_shutdownTimer->isActive()) {
+        forceResetState();
     }
 }
 
@@ -1030,6 +1097,9 @@ void OverviewController::realDeactivate()
 
 void OverviewController::toggle()
 {
+    if (screenLocked()) {
+        return;
+    }
     if (!m_sceneVisible || m_shutdownTimer->isActive() || !m_overviewActive) {
         activate();
     } else {
@@ -1039,6 +1109,9 @@ void OverviewController::toggle()
 
 void OverviewController::handleMetaToggle()
 {
+    if (screenLocked()) {
+        return;
+    }
     const bool rapidTap = m_metaTapTimer.isValid() && m_metaTapTimer.elapsed() < m_doubleTapThresholdMs;
     m_metaTapTimer.restart();
 
@@ -1062,6 +1135,9 @@ void OverviewController::handleMetaToggle()
 
 void OverviewController::handleAppsShortcut()
 {
+    if (screenLocked()) {
+        return;
+    }
     m_dockClickTimer.invalidate();
     m_metaNumberTimer.invalidate();
     if (!m_sceneVisible || !m_overviewActive) {
@@ -1080,6 +1156,9 @@ void OverviewController::handleAppsShortcut()
 
 void OverviewController::openAppsMode()
 {
+    if (screenLocked()) {
+        return;
+    }
     resetSwipeTrackers();
     if (!m_sceneVisible || !m_overviewActive) {
         if (!m_appsMode) {
@@ -1187,6 +1266,34 @@ void OverviewController::handlePlasmaGlobalShortcutPressed(const QString &compon
         || shortcutUnique == QStringLiteral("activate next task manager entry")
         || shortcutUnique == QStringLiteral("activate previous task manager entry")) {
         m_metaNumberTimer.restart();
+    }
+}
+
+void OverviewController::handleKsmserverGlobalShortcutPressed(const QString &componentUnique,
+                                                                const QString &shortcutUnique,
+                                                                qlonglong timestamp)
+{
+    Q_UNUSED(componentUnique)
+    Q_UNUSED(timestamp)
+    if (shortcutUnique == QStringLiteral("Lock Session")) {
+        dismissIfLockedOrLocking();
+    }
+}
+
+void OverviewController::handleScreenSaverAboutToLock()
+{
+    dismissIfLockedOrLocking();
+}
+
+void OverviewController::handleScreenSaverActiveChanged(bool active)
+{
+    const bool wasLocked = screenLocked();
+    m_dbusScreenLocked = active;
+    if (active) {
+        dismissIfLockedOrLocking();
+    }
+    if (screenLocked() != wasLocked) {
+        Q_EMIT screenLockedChanged();
     }
 }
 

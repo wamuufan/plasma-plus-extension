@@ -250,23 +250,46 @@ if [[ "${SKIP_DEPS}" -eq 0 ]]; then
     fi
 fi
 
+canonicalize_dir() {
+    local dir="$1"
+    if [[ -z "${dir}" ]]; then
+        return 0
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -- "${dir}" 2>/dev/null || printf '%s\n' "${dir}"
+    elif command -v readlink >/dev/null 2>&1; then
+        readlink -f -- "${dir}" 2>/dev/null || printf '%s\n' "${dir}"
+    elif [[ -d "${dir}" ]]; then
+        (cd -P -- "${dir}" && pwd -P) 2>/dev/null || printf '%s\n' "${dir}"
+    else
+        printf '%s\n' "${dir}"
+    fi
+}
+
 SYS_QT_PLUGINS=""
-for qt_plug_cand in "/usr/lib64/qt6/plugins" "/usr/lib/x86_64-linux-gnu/qt6/plugins" "/usr/lib/qt6/plugins"; do
-    if [[ -d "${qt_plug_cand}" ]]; then
-        SYS_QT_PLUGINS="${qt_plug_cand}"
-        break
+if command -v qtpaths6 >/dev/null 2>&1; then
+    SYS_QT_PLUGINS="$(qtpaths6 --plugin-dir 2>/dev/null || true)"
+    if [[ -z "${SYS_QT_PLUGINS}" ]]; then
+        SYS_QT_PLUGINS="$(qtpaths6 --query QT_INSTALL_PLUGINS 2>/dev/null || true)"
     fi
-done
+elif command -v qtpaths >/dev/null 2>&1; then
+    SYS_QT_PLUGINS="$(qtpaths --plugin-dir 2>/dev/null || true)"
+    if [[ -z "${SYS_QT_PLUGINS}" ]]; then
+        SYS_QT_PLUGINS="$(qtpaths --query QT_INSTALL_PLUGINS 2>/dev/null || true)"
+    fi
+fi
 if [[ -z "${SYS_QT_PLUGINS}" ]]; then
-    if command -v qtpaths6 >/dev/null 2>&1; then
-        SYS_QT_PLUGINS="$(qtpaths6 --plugin-dir 2>/dev/null || true)"
-    elif command -v qtpaths >/dev/null 2>&1; then
-        SYS_QT_PLUGINS="$(qtpaths --plugin-dir 2>/dev/null || true)"
-    fi
+    for qt_plug_cand in "/usr/lib64/qt6/plugins" "/usr/lib/x86_64-linux-gnu/qt6/plugins" "/usr/lib/qt6/plugins"; do
+        if [[ -d "${qt_plug_cand}" ]]; then
+            SYS_QT_PLUGINS="${qt_plug_cand}"
+            break
+        fi
+    done
 fi
 if [[ -z "${SYS_QT_PLUGINS}" ]]; then
     SYS_QT_PLUGINS="/usr/lib/qt6/plugins"
 fi
+SYS_QT_PLUGINS="$(canonicalize_dir "${SYS_QT_PLUGINS}")"
 
 if [[ "${SYS_QT_PLUGINS}" == "/usr/lib64/qt6/plugins" ]]; then
     USER_QT_PLUGINS="${HOME}/.local/lib64/qt6/plugins"
@@ -275,22 +298,23 @@ else
 fi
 
 SYS_QT_QML=""
-for qt_qml_cand in "/usr/lib64/qt6/qml" "/usr/lib/x86_64-linux-gnu/qt6/qml" "/usr/lib/qt6/qml"; do
-    if [[ -d "${qt_qml_cand}" ]]; then
-        SYS_QT_QML="${qt_qml_cand}"
-        break
-    fi
-done
+if command -v qtpaths6 >/dev/null 2>&1; then
+    SYS_QT_QML="$(qtpaths6 --query QT_INSTALL_QML 2>/dev/null || true)"
+elif command -v qtpaths >/dev/null 2>&1; then
+    SYS_QT_QML="$(qtpaths --query QT_INSTALL_QML 2>/dev/null || true)"
+fi
 if [[ -z "${SYS_QT_QML}" ]]; then
-    if command -v qtpaths6 >/dev/null 2>&1; then
-        SYS_QT_QML="$(qtpaths6 --query QT_INSTALL_QML 2>/dev/null || true)"
-    elif command -v qtpaths >/dev/null 2>&1; then
-        SYS_QT_QML="$(qtpaths --query QT_INSTALL_QML 2>/dev/null || true)"
-    fi
+    for qt_qml_cand in "/usr/lib64/qt6/qml" "/usr/lib/x86_64-linux-gnu/qt6/qml" "/usr/lib/qt6/qml"; do
+        if [[ -d "${qt_qml_cand}" ]]; then
+            SYS_QT_QML="${qt_qml_cand}"
+            break
+        fi
+    done
 fi
 if [[ -z "${SYS_QT_QML}" ]]; then
     SYS_QT_QML="/usr/lib/qt6/qml"
 fi
+SYS_QT_QML="$(canonicalize_dir "${SYS_QT_QML}")"
 
 if [[ "${SYS_QT_QML}" == "/usr/lib64/qt6/qml" ]]; then
     USER_QT_QML="${HOME}/.local/lib64/qt6/qml"

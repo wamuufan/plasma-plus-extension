@@ -518,6 +518,13 @@ FocusScope {
             }
 
             KWinComponents.WindowThumbnail {
+                property bool cachedPopupWindow: false
+                function refreshPopupFlag() {
+                    cachedPopupWindow = Boolean(model.window && model.window.popupWindow === true)
+                }
+                Component.onCompleted: refreshPopupFlag()
+                onWIdChanged: refreshPopupFlag()
+
                 readonly property bool isPlasmaShell: model.window.resourceClass === "plasmashell"
                                                       || model.window.resourceName === "plasmashell"
                 readonly property bool isPlasmaPopup: !model.window.hidden
@@ -526,7 +533,7 @@ FocusScope {
                                                       && !model.window.desktopWindow
                                                       && model.window.width > 0
                                                       && model.window.height > 0
-                                                      && (model.window.popupWindow === true
+                                                      && (cachedPopupWindow
                                                           || model.window.appletPopup === true
                                                           || model.window.tooltip === true
                                                           || model.window.dropdownMenu === true
@@ -1476,9 +1483,7 @@ FocusScope {
                                                  : Math.max(1, Math.ceil(controller.appsModel.count / itemsPerPage))
             readonly property int pageCount: (draggingGridPage >= 0 && hasFolderApi) ? (basePageCount + 1) : basePageCount
             onPageCountChanged: {
-                if (appPages.currentIndex >= pageCount) {
-                    appPages.currentIndex = Math.max(0, pageCount - 1)
-                }
+                appPages.syncPagesModel()
             }
 
             property string openFolderId: ""
@@ -1841,9 +1846,13 @@ FocusScope {
             function startGridDrag(page, slot, itemData, px, py) {
                 closeContextMenu()
                 resetReorderDwell()
+                const startPage = (page >= 0) ? page : Math.max(0, appPages.currentIndex)
                 draggingGridPage = page
                 draggingGridSlot = slot
                 draggingItemData = itemData || ({})
+                if (appPages.currentIndex !== startPage && startPage < appPagesModel.count) {
+                    appPages.currentIndex = startPage
+                }
                 updateGridDrag(px, py)
             }
 
@@ -1984,6 +1993,54 @@ FocusScope {
                 const dstP = hoverGridPage
                 const dstS = hoverGridSlot
                 const doMerge = hoverIsMerge
+                const dropPage = Math.max(0, appPages.currentIndex)
+                const preDropBaseCount = basePageCount
+
+                if (!hasFolderApi || srcP < 0 || srcS < 0) {
+                    draggingGridPage = -1
+                    draggingGridSlot = -1
+                    hoverGridPage = -1
+                    hoverGridSlot = -1
+                    hoverIsMerge = false
+                    draggingItemData = ({})
+                    pendingEdgeDir = 0
+                    return
+                }
+
+                let desiredPage = dropPage
+
+                if (doMerge && container.dragFolderMergeEnabled && dstP >= 0 && dstS >= 0 && (srcP !== dstP || srcS !== dstS)) {
+                    controller.appsModel.dropOntoPageItem(srcP, srcS, dstP, dstS)
+                    const postCount = Math.max(1, controller.appsModel.pageCount)
+                    const removedPages = preDropBaseCount - postCount
+                    let mergedPage = dstP
+                    if (removedPages > 0 && srcP < dstP) {
+                        mergedPage = Math.max(0, dstP - removedPages)
+                    }
+                    desiredPage = Math.min(mergedPage, postCount - 1)
+                } else if (isFreePlacement) {
+                    if (dstP >= 0 && dstS >= 0 && (srcP !== dstP || srcS !== dstS)) {
+                        const res = controller.appsModel.movePageItem(srcP, srcS, dstP, dstS)
+                        if (res && res.page !== undefined) {
+                            desiredPage = res.page
+                        }
+                    } else if (dropPage !== srcP && dropPage >= preDropBaseCount) {
+                        const res = controller.appsModel.movePageItem(srcP, srcS, dropPage, 0)
+                        if (res && res.page !== undefined) {
+                            desiredPage = res.page
+                        }
+                    } else {
+                        controller.appsModel.compactEmptyPages()
+                    }
+                } else {
+                    if (dropPage !== srcP && dropPage >= preDropBaseCount) {
+                        const res = controller.appsModel.movePageItem(srcP, srcS, dropPage, itemCountOnPage(dropPage))
+                        if (res && res.page !== undefined) {
+                            desiredPage = res.page
+                        }
+                    }
+                    controller.appsModel.compactEmptyPages()
+                }
 
                 draggingGridPage = -1
                 draggingGridSlot = -1
@@ -1993,42 +2050,17 @@ FocusScope {
                 draggingItemData = ({})
                 pendingEdgeDir = 0
 
-                if (!hasFolderApi || srcP < 0 || srcS < 0) {
-                    return
-                }
-                if (doMerge && container.dragFolderMergeEnabled && dstP >= 0 && dstS >= 0 && (srcP !== dstP || srcS !== dstS)) {
-                    controller.appsModel.dropOntoPageItem(srcP, srcS, dstP, dstS)
-                } else if (isFreePlacement) {
-                    if (dstP >= 0 && dstS >= 0 && (srcP !== dstP || srcS !== dstS)) {
-                        const res = controller.appsModel.movePageItem(srcP, srcS, dstP, dstS)
-                        if (res && res.page !== undefined) {
-                            appPages.currentIndex = res.page
-                        }
-                    } else if (appPages.currentIndex !== srcP && appPages.currentIndex >= basePageCount) {
-                        const res = controller.appsModel.movePageItem(srcP, srcS, appPages.currentIndex, 0)
-                        if (res && res.page !== undefined) {
-                            appPages.currentIndex = res.page
-                        }
-                    } else {
-                        controller.appsModel.compactEmptyPages()
-                    }
-                } else {
-                    if (appPages.currentIndex !== srcP && appPages.currentIndex >= basePageCount) {
-                        const res = controller.appsModel.movePageItem(srcP, srcS, appPages.currentIndex, itemCountOnPage(appPages.currentIndex))
-                        if (res && res.page !== undefined) {
-                            appPages.currentIndex = res.page
-                        }
-                    }
-                    controller.appsModel.compactEmptyPages()
-                }
-                if (appPages.currentIndex >= controller.appsModel.pageCount) {
-                    appPages.currentIndex = Math.max(0, controller.appsModel.pageCount - 1)
+                const finalPageCount = Math.max(1, controller.appsModel.pageCount)
+                const clampedTarget = Math.max(0, Math.min(desiredPage, finalPageCount - 1))
+                if (appPages.currentIndex !== clampedTarget) {
+                    appPages.currentIndex = clampedTarget
                 }
             }
 
             function cancelGridDrag() {
                 edgePageTimer.stop()
                 resetReorderDwell()
+                const keepPage = Math.max(0, appPages.currentIndex)
                 draggingGridPage = -1
                 draggingGridSlot = -1
                 hoverGridPage = -1
@@ -2038,6 +2070,10 @@ FocusScope {
                 pendingEdgeDir = 0
                 if (hasFolderApi) {
                     controller.appsModel.compactEmptyPages()
+                }
+                const clamped = Math.min(keepPage, Math.max(0, basePageCount - 1))
+                if (appPages.currentIndex !== clamped) {
+                    appPages.currentIndex = clamped
                 }
             }
 
@@ -2345,6 +2381,10 @@ FocusScope {
                 }
             }
 
+            ListModel {
+                id: appPagesModel
+            }
+
             ListView {
                 id: appPages
                 anchors.fill: parent
@@ -2374,6 +2414,27 @@ FocusScope {
                                                            || container.appsProgress > 0.001
                                                            || controller.appsMode
                                                            || (controller.appsGestureInProgress === true)
+                function syncPagesModel() {
+                    const targetCount = gridReady ? Math.max(0, appGridStage.pageCount) : 0
+                    if (appPagesModel.count === targetCount) {
+                        return
+                    }
+                    const hadItems = appPagesModel.count > 0
+                    const savedIndex = hadItems ? Math.max(0, currentIndex) : 0
+                    while (appPagesModel.count < targetCount) {
+                        appPagesModel.append({ pageSlot: appPagesModel.count })
+                    }
+                    while (appPagesModel.count > targetCount) {
+                        appPagesModel.remove(appPagesModel.count - 1)
+                    }
+                    if (targetCount > 0) {
+                        const targetIndex = Math.min(savedIndex, targetCount - 1)
+                        if (currentIndex !== targetIndex) {
+                            currentIndex = targetIndex
+                        }
+                    }
+                }
+                onGridReadyChanged: syncPagesModel()
                 onShouldPopulateGridChanged: {
                     if (shouldPopulateGrid && !gridReady) {
                         gridReady = true
@@ -2383,9 +2444,10 @@ FocusScope {
                     if (shouldPopulateGrid && !gridReady) {
                         gridReady = true
                     }
+                    syncPagesModel()
                 }
 
-                model: gridReady ? appGridStage.pageCount : 0
+                model: appPagesModel
 
                 delegate: Item {
                     id: pageDelegate

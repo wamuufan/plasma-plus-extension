@@ -183,12 +183,13 @@ public:
     void setHostDesktopGridHeight(int height);
     int hostCurrentDesktopIndex() const { return m_hostCurrentDesktopIndex; }
     void setHostCurrentDesktopIndex(int index);
-    bool screenLocked() const { return m_screenLocked; }
+    bool screenLocked() const { return m_screenLocked || m_dbusScreenLocked; }
     void setScreenLocked(bool locked);
     int gestureConfigRevision() const { return m_gestureConfigRevision; }
 
     Q_INVOKABLE void activate();
     Q_INVOKABLE void deactivate();
+    Q_INVOKABLE void forceResetState();
     Q_INVOKABLE void toggle();
     Q_INVOKABLE void openAppsMode();
     Q_INVOKABLE void closeAppsMode();
@@ -241,6 +242,9 @@ public Q_SLOTS:
 
 private Q_SLOTS:
     void handlePlasmaGlobalShortcutPressed(const QString &componentUnique, const QString &shortcutUnique, qlonglong timestamp);
+    void handleKsmserverGlobalShortcutPressed(const QString &componentUnique, const QString &shortcutUnique, qlonglong timestamp);
+    void handleScreenSaverActiveChanged(bool active);
+    void handleScreenSaverAboutToLock();
 
 private:
     enum class SwipeTarget {
@@ -268,6 +272,7 @@ private:
 
     void resetSwipeTrackers();
     void finishSwipe(bool forcedCommit);
+    void dismissIfLockedOrLocking();
 
     AppListModel *m_appsModel = nullptr;
     QTimer *m_shutdownTimer = nullptr;
@@ -295,6 +300,7 @@ private:
     int m_hostDesktopGridHeight = 1;
     int m_hostCurrentDesktopIndex = 0;
     bool m_screenLocked = false;
+    bool m_dbusScreenLocked = false;
 
     bool m_sceneVisible = false;
     bool m_overviewActive = false;
