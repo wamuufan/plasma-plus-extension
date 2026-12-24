@@ -14,6 +14,7 @@
 
 struct ei_event;
 struct ei_seat;
+struct ei_touch;
 
 namespace {
 
@@ -24,8 +25,11 @@ constexpr int kEventDeviceRemoved = 6;
 constexpr int kEventDevicePaused = 7;
 constexpr int kEventDeviceResumed = 8;
 constexpr int kCapPointerAbsolute = 1 << 1;
+constexpr int kCapTouch = 1 << 3;
 constexpr int kCapButton = 1 << 5;
-constexpr int kPortalPointer = 2; // connectToEIS() capability flag
+// connectToEIS() capability flags
+constexpr int kPortalPointer = 2;
+constexpr int kPortalTouch = 4;
 
 struct LibEi {
     ei *(*newSender)(void *) = nullptr;
@@ -46,6 +50,11 @@ struct LibEi {
     void (*motionAbsolute)(ei_device *, double, double) = nullptr;
     void (*button)(ei_device *, uint32_t, bool) = nullptr;
     void (*frame)(ei_device *, uint64_t) = nullptr;
+    ei_touch *(*touchNew)(ei_device *) = nullptr;
+    void (*touchDown)(ei_touch *, double, double) = nullptr;
+    void (*touchMotion)(ei_touch *, double, double) = nullptr;
+    void (*touchUp)(ei_touch *) = nullptr;
+    ei_touch *(*touchUnref)(ei_touch *) = nullptr;
     bool ok = false;
 };
 
@@ -80,6 +89,11 @@ const LibEi &libei()
         resolve(l.motionAbsolute, "ei_device_pointer_motion_absolute");
         resolve(l.button, "ei_device_button_button");
         resolve(l.frame, "ei_device_frame");
+        resolve(l.touchNew, "ei_device_touch_new");
+        resolve(l.touchDown, "ei_touch_down");
+        resolve(l.touchMotion, "ei_touch_motion");
+        resolve(l.touchUp, "ei_touch_up");
+        resolve(l.touchUnref, "ei_touch_unref");
         l.ok = ok;
         return l;
     }();
@@ -122,7 +136,7 @@ void PanelClicker::prepare()
     }
     // Asynchronous on purpose: the service is the process we are running in
     QDBusMessage msg = eisCall(QStringLiteral("connectToEIS"));
-    msg << kPortalPointer;
+    msg << (m_wantTouch ? kPortalPointer | kPortalTouch : kPortalPointer);
     m_connectCall = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg), this);
     connect(m_connectCall, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
         watcher->deleteLater();
@@ -174,7 +188,11 @@ void PanelClicker::dispatch()
     while (ei_event *event = l.getEvent(m_ei)) {
         switch (l.eventType(event)) {
         case kEventSeatAdded:
-            l.bindCapabilities(l.eventSeat(event), kCapPointerAbsolute, kCapButton, nullptr);
+            if (m_wantTouch) {
+                l.bindCapabilities(l.eventSeat(event), kCapPointerAbsolute, kCapButton, kCapTouch, nullptr);
+            } else {
+                l.bindCapabilities(l.eventSeat(event), kCapPointerAbsolute, kCapButton, nullptr);
+            }
             break;
         case kEventDeviceResumed: {
             ei_device *device = l.eventDevice(event);
@@ -203,6 +221,20 @@ void PanelClicker::dispatch()
     } else {
         flush();
     }
+}
+
+void PanelClicker::swipe(const QPointF &from, const QPointF &to, const QPointF &pointerPos)
+{
+    if (m_ei && !m_wantTouch) {
+        close(); // still open from the last click, but without touch
+    }
+    if (!m_ei && !m_connectCall) {
+        m_wantTouch = true; // only asked for when a panel has to be brought back
+    }
+    m_hasSwipe = true;
+    m_swipeFrom = from;
+    m_swipeTo = to;
+    movePointer(pointerPos); // touching hides the pointer, moving it shows it again
 }
 
 void PanelClicker::movePointer(const QPointF &pos)
@@ -240,6 +272,10 @@ void PanelClicker::flush()
 {
     if (!m_device) {
         return;
+    }
+    if (m_hasSwipe) {
+        m_hasSwipe = false;
+        sendSwipe();
     }
     if (m_hasMotion) {
         m_hasMotion = false;
@@ -289,6 +325,22 @@ void PanelClicker::sendMotion(const QPointF &pos)
     l.frame(m_device, l.now(m_ei));
 }
 
+void PanelClicker::sendSwipe()
+{
+    const LibEi &l = libei();
+    if (!l.hasCapability(m_device, kCapTouch)) {
+        return;
+    }
+    ei_touch *touch = l.touchNew(m_device);
+    l.touchDown(touch, m_swipeFrom.x(), m_swipeFrom.y());
+    l.frame(m_device, l.now(m_ei));
+    l.touchMotion(touch, m_swipeTo.x(), m_swipeTo.y());
+    l.frame(m_device, l.now(m_ei));
+    l.touchUp(touch);
+    l.frame(m_device, l.now(m_ei));
+    l.touchUnref(touch);
+}
+
 void PanelClicker::sendButton(bool pressed)
 {
     const LibEi &l = libei();
@@ -305,6 +357,8 @@ void PanelClicker::close()
     }
     m_step = Step::Idle;
     m_hasMotion = false;
+    m_hasSwipe = false;
+    m_wantTouch = false;
     m_device = nullptr;
     m_closeWhenConnected = m_connectCall != nullptr; // the reply carries the cookie needed to disconnect
     if (m_notifier) {

@@ -29,6 +29,9 @@ Item {
             readonly property bool isBottomPanel: (model.window.y - targetScreen.geometry.y) > (targetScreen.geometry.height * 0.5)
             readonly property bool isTopPanel: !isBottomPanel && (model.window.y - targetScreen.geometry.y) < (targetScreen.geometry.height * 0.25)
             property bool wasHiddenOnOpen: model.window.hidden === true
+            // Stays in place while the scene closes: the real panel is about to be clicked there
+            property bool held: false
+            readonly property bool slides: wasHiddenOnOpen && !held
             Component.onCompleted: {
                 wasHiddenOnOpen = (model.window.hidden === true)
             }
@@ -40,7 +43,7 @@ Item {
             wId: model.window.internalId
             x: model.window.x - targetScreen.geometry.x
             y: (model.window.y - targetScreen.geometry.y)
-               + (wasHiddenOnOpen
+               + (slides
                   ? (isBottomPanel
                      ? (1.0 - container.ovFactor) * (model.window.height + Kirigami.Units.largeSpacing * 2)
                      : (isTopPanel
@@ -49,7 +52,16 @@ Item {
                   : 0)
             width: model.window.width
             height: model.window.height
-            opacity: wasHiddenOnOpen ? container.ovFactor : 1.0
+            opacity: slides ? container.ovFactor : 1.0
+
+            Connections {
+                target: controller
+                function onOverviewActiveChanged() {
+                    if (controller.overviewActive) {
+                        panelThumb.held = false
+                    }
+                }
+            }
 
             // The real panel gets no input while the scene is open: the controller closes the
             // scene and repeats the click there.
@@ -59,9 +71,11 @@ Item {
                 onPressed: function(mouse) { mouse.accepted = true }
                 onClicked: function(mouse) {
                     mouse.accepted = true
-                    controller.requestPanelClick(model.window,
-                                                 Qt.point(model.window.x + mouse.x, model.window.y + mouse.y),
-                                                 mouse.button, panelThumb.isBottomPanel)
+                    panelThumb.held = controller.requestPanelClick(
+                        model.window, Qt.point(model.window.x + mouse.x, model.window.y + mouse.y),
+                        mouse.button, panelThumb.isBottomPanel,
+                        Qt.rect(targetScreen.geometry.x, targetScreen.geometry.y,
+                                targetScreen.geometry.width, targetScreen.geometry.height))
                 }
             }
         }

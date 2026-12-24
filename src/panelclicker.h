@@ -26,6 +26,9 @@ public:
 
     // Connect early, while the closing animation is still running
     void prepare();
+    // Brings an auto-hidden panel back with a touch swipe from its screen edge. Unlike the pointer,
+    // this also works while our scene is open, so the panel is already there once the scene closes.
+    void swipe(const QPointF &from, const QPointF &to, const QPointF &pointerPos);
     // All positions are global compositor coordinates. Queued until the connection is ready.
     void movePointer(const QPointF &pos);
     void click(const QPointF &pos, Qt::MouseButton button, const QPointF &returnPos);
@@ -40,6 +43,7 @@ private:
     void nextStep();
     void sendMotion(const QPointF &pos);
     void sendButton(bool pressed);
+    void sendSwipe();
 
     QDBusPendingCallWatcher *m_connectCall = nullptr;
     QSocketNotifier *m_notifier = nullptr;
@@ -51,6 +55,10 @@ private:
     bool m_closeWhenConnected = false;
     unsigned int m_sequence = 0;
 
+    bool m_wantTouch = false;
+    bool m_hasSwipe = false;
+    QPointF m_swipeFrom;
+    QPointF m_swipeTo;
     bool m_hasMotion = false;
     QPointF m_motionPos;
     Step m_step = Step::Idle;

@@ -1100,18 +1100,21 @@ void OverviewController::setFastClose(bool fast)
     }
 }
 
-void OverviewController::requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock)
+bool OverviewController::requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock, const QRectF &screenArea)
 {
     const int action = isDock ? m_cfg.dockClickAction : m_cfg.panelClickAction;
     if (!panelWindow || action == OverviewConfig::PanelClickNothing || !m_sceneVisible || !m_overviewActive || screenLocked()) {
-        return;
+        return false;
     }
     if (action == OverviewConfig::PanelClickLeave
         || (button != Qt::LeftButton && !m_cfg.panelForwardOtherButtons)) {
         deactivate();
-        return;
+        return false;
     }
     m_panelClickFromApps = m_appsMode;
+    if (panelWindow->property("hidden").toBool()) {
+        revealPanel(panelWindow, globalPos, screenArea);
+    }
     m_panelClicker->prepare();
     setFastClose(true);
     deactivate();
@@ -1119,6 +1122,54 @@ void OverviewController::requestPanelClick(QObject *panelWindow, const QPointF &
     m_panelClickWindow = panelWindow;
     m_panelClickPos = globalPos;
     m_panelClickButton = button;
+    return true;
+}
+
+// Auto-hidden and window-dodging panels: bring the real one back behind the scene, so that it does
+// not have to slide in for the click after the scene has closed.
+void OverviewController::revealPanel(const QObject *panelWindow, const QPointF &globalPos, const QRectF &area)
+{
+    const QRectF panel(panelWindow->property("x").toReal(), panelWindow->property("y").toReal(),
+                       panelWindow->property("width").toReal(), panelWindow->property("height").toReal());
+    if (area.isEmpty() || panel.isEmpty()) {
+        return;
+    }
+
+    constexpr qreal distance = 200; // KWin wants at least 44
+    QPointF from = globalPos;
+    QPointF to = globalPos;
+    int border;
+    QString borderName;
+    if (panel.width() >= panel.height()) {
+        const bool bottom = panel.center().y() > area.center().y();
+        from.setY(bottom ? area.bottom() - 0.5 : area.top() + 0.5);
+        to.setY(from.y() + (bottom ? -distance : distance));
+        border = bottom ? 4 : 0;
+        borderName = bottom ? QStringLiteral("Bottom") : QStringLiteral("Top");
+    } else {
+        const bool right = panel.center().x() > area.center().x();
+        from.setX(right ? area.right() - 0.5 : area.left() + 0.5);
+        to.setX(from.x() + (right ? -distance : distance));
+        border = right ? 2 : 6;
+        borderName = right ? QStringLiteral("Right") : QStringLiteral("Left");
+    }
+
+    // The swipe would also start an action chosen for this edge on KDE's Touchscreen page
+    const auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
+    if (kwinCfg->group(QStringLiteral("TouchEdges")).readEntry(borderName, QStringLiteral("None")) != QLatin1String("None")) {
+        return;
+    }
+    const QStringList groups = kwinCfg->groupList();
+    for (const QString &name : groups) {
+        const KConfigGroup group = kwinCfg->group(name);
+        const QStringList keys = group.keyList();
+        for (const QString &key : keys) {
+            if (key.contains(QLatin1String("TouchBorder")) && group.readEntry(key, QList<int>()).contains(border)) {
+                return;
+            }
+        }
+    }
+    m_panelClicker->swipe(from, to, globalPos);
 }
 
 void OverviewController::movePointer(const QPointF &globalPos)

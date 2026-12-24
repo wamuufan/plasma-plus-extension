@@ -220,7 +220,8 @@ public:
     Q_INVOKABLE bool onWorkspaceWindowActivated(bool isMinimized);
 
     // Panel clicks: close the scene, then repeat the click on the real panel
-    Q_INVOKABLE void requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock);
+    // Returns true if the click will be repeated on the real panel
+    Q_INVOKABLE bool requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock, const QRectF &screenArea);
     Q_INVOKABLE void movePointer(const QPointF &globalPos);
     Q_INVOKABLE void sendPanelClick(const QPointF &globalPos, int button, const QPointF &returnPos);
 
@@ -312,6 +313,7 @@ private:
     int m_panelClickButton = Qt::NoButton;
     bool m_panelClickFromApps = false;
     QElapsedTimer m_panelClickSentTimer;
+    void revealPanel(const QObject *panelWindow, const QPointF &globalPos, const QRectF &area);
     bool m_fastClose = false;
 
     OverviewConfig::OverviewConfig m_cfg;
