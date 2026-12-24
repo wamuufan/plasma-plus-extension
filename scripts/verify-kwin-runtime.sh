@@ -78,6 +78,29 @@ KWIN_LOG="${TMP_RT}/kwin_wayland.log"
 DRIVER_CPP="${TMP_RT}/runtime_driver.cpp"
 DRIVER_BIN="${TMP_RT}/runtime_driver"
 
+# D-Bus can start desktop services inside the test session that outlive it and keep writing to the
+# terminal. Stop everything that still uses this run's private XDG_RUNTIME_DIR; the real session
+# uses a different directory and is never matched.
+stop_session_leftovers() {
+    local sig="" env_file="" pid="" found=0
+    for sig in TERM KILL; do
+        found=0
+        for env_file in /proc/[0-9]*/environ; do
+            pid="${env_file#/proc/}"
+            pid="${pid%/environ}"
+            if [[ "${pid}" != "$$" ]] \
+                && grep -zqxF -- "XDG_RUNTIME_DIR=${TMP_RT}/runtime" "${env_file}" 2>/dev/null; then
+                kill -"${sig}" "${pid}" 2>/dev/null || true
+                found=1
+            fi
+        done
+        if [[ "${found}" -eq 0 ]]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+}
+
 cleanup() {
     local pid_file=""
     local pid=""
@@ -91,6 +114,7 @@ cleanup() {
             fi
         fi
     done
+    stop_session_leftovers
     if [[ -n "${TMP_RT:-}" && -d "${TMP_RT}" ]]; then
         rm -rf "${TMP_RT:?}"
     fi
@@ -136,6 +160,9 @@ Overview=Meta+W,Meta+W,Toggle Overview
 activate application launcher=Meta\tAlt+F1,Meta\tAlt+F1,Activate Application Launcher
 next activity=Meta+A,none,Walk through activities
 EOF
+
+# A setting that is not ours: restoring must keep it
+printf '[Windows]\nRollOverDesktops=true\n' > "${FAKE_HOME}/.config/kwinrc"
 
 echo "Installing into isolated HOME (${FAKE_HOME})..."
 HOME="${FAKE_HOME}" \
@@ -474,6 +501,10 @@ static int runKcmAction(int argc, char **argv, const QString &soPath, bool apply
     } else {
         if (!status.contains(QStringLiteral("Standalone Meta bound: No"))) {
             std::cerr << "Error: KCM restore status check failed.\n";
+            return 1;
+        }
+        if (!status.contains(QStringLiteral("Effect enabled: No"))) {
+            std::cerr << "Error: KCM restore left the effect enabled.\n";
             return 1;
         }
     }
@@ -975,6 +1006,11 @@ if printf '%s\n' "${FILTERED_LOG}" | grep -qE "${FATAL_PATTERN}"; then
     exit 1
 fi
 echo "[OK] No fatal QML/plugin/OpenGL errors in kwin_wayland log."
+
+if ! grep -qxF "RollOverDesktops=true" "${FAKE_HOME}/.config/kwinrc"; then
+    echo "Error: Unrelated kwinrc settings were lost during apply/restore." >&2
+    exit 1
+fi
 
 echo "Verifying uninstall.sh cleanup from runtime test HOME..."
 HOME="${FAKE_HOME}" "${FAKE_HOME}/.local/bin/PlasmaPlus/uninstall.sh" <<< $'y\ny\n'

@@ -283,7 +283,6 @@ private:
     QElapsedTimer m_swipeCooldownTimer;
     QElapsedTimer m_lastDesktopSwitchTimer;
     QElapsedTimer m_desktopTransitionTimer;
-    QElapsedTimer m_dockClickTimer;
     QElapsedTimer m_metaNumberTimer;
 
     OverviewConfig::OverviewConfig m_cfg;

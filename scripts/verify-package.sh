@@ -109,7 +109,9 @@ REQUIRED_FILES=(
     "PlasmaPlus-bin/qml/org/plasmaplus/private/qmldir"
     "PlasmaPlus-bin/effect/metadata.json"
     "PlasmaPlus-bin/effect/contents/ui/main.qml"
-    "PlasmaPlus-bin/effect/contents/ui/Main.qml"
+    "PlasmaPlus-bin/effect/contents/ui/OverviewScene.qml"
+    "PlasmaPlus-bin/effect/contents/ui/PrimaryLayer.qml"
+    "PlasmaPlus-bin/effect/contents/ui/AppGrid.qml"
     "PlasmaPlus-bin/kcm_plasmaplus.so"
     "PlasmaPlus-bin/kwin_plasmaplus_config.so"
     "PlasmaPlus-bin/plasmoid/metadata.json"
@@ -568,8 +570,7 @@ QT_QPA_PLATFORM=offscreen "${SMOKE_BIN}" \
     "${BIN_DIR}/qml" \
     "${QML_STUBS_DIR}" \
     "${QML_STUBS_DIR}/org/kde/kwin/Workspace.qml" \
-    "${BIN_DIR}/effect/contents/ui/main.qml" \
-    "${BIN_DIR}/effect/contents/ui/Main.qml" \
+    "${BIN_DIR}/effect/contents/ui/"*.qml \
     "${BIN_DIR}/plasmoid/contents/ui/main.qml"
 
 echo "=== [Step E] Running QML static lint ==="
@@ -588,8 +589,7 @@ if [[ -n "${QMLLINT_BIN}" ]]; then
     "${QMLLINT_BIN}" \
         -I "${BIN_DIR}/qml" \
         -I "${QML_STUBS_DIR}" \
-        "${BIN_DIR}/effect/contents/ui/main.qml" \
-        "${BIN_DIR}/effect/contents/ui/Main.qml" \
+        "${BIN_DIR}/effect/contents/ui/"*.qml \
         "${BIN_DIR}/plasmoid/contents/ui/main.qml"
     echo "[OK] QML lint passed."
 else
@@ -617,13 +617,22 @@ echo "[OK] Qt minimum version rejection verified (6.99.0 rejected before creatin
 FAKE_HOME="${TMP_DIR}/fake-home"
 mkdir -p "${FAKE_HOME}/.config"
 
+# Scene file from before the rename; the installer must clean it up
+mkdir -p "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui"
+touch "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui/Main.qml"
+
 HOME="${FAKE_HOME}" "${EXTRACTED_DIR}/install.sh" --skip-deps
+
+if [[ -e "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui/Main.qml" ]]; then
+    echo "Error: install.sh left the obsolete Main.qml behind." >&2
+    exit 1
+fi
 
 ENV_CONF="${FAKE_HOME}/.config/environment.d/90-plasmaplus-plugins.conf"
 if [[ ! -f "${ENV_CONF}" ]] \
     || ! grep -qF "${FAKE_HOME}" "${ENV_CONF}" \
     || ! grep -qF "QT_PLUGIN_PATH=" "${ENV_CONF}" \
-    || ! grep -qF "QML2_IMPORT_PATH=" "${ENV_CONF}"; then
+    || ! grep -qF "QML_IMPORT_PATH=" "${ENV_CONF}"; then
     echo "Error: Missing or invalid environment.d config: ${ENV_CONF}" >&2
     exit 1
 fi
@@ -632,8 +641,12 @@ PLASMA_ENV_SH="${FAKE_HOME}/.config/plasma-workspace/env/90-plasmaplus-plugins.s
 if [[ ! -f "${PLASMA_ENV_SH}" ]] \
     || ! grep -qF "${FAKE_HOME}" "${PLASMA_ENV_SH}" \
     || ! grep -qF "QT_PLUGIN_PATH" "${PLASMA_ENV_SH}" \
-    || ! grep -qF "QML2_IMPORT_PATH" "${PLASMA_ENV_SH}"; then
+    || ! grep -qF "QML_IMPORT_PATH" "${PLASMA_ENV_SH}"; then
     echo "Error: Missing or invalid plasma-workspace/env script: ${PLASMA_ENV_SH}" >&2
+    exit 1
+fi
+if grep -qE "QML2_IMPORT_PATH|[=:\"]/usr/" "${ENV_CONF}" "${PLASMA_ENV_SH}"; then
+    echo "Error: System Qt paths or QML2_IMPORT_PATH must not be exported to the whole session." >&2
     exit 1
 fi
 if ! sh -n "${PLASMA_ENV_SH}"; then
@@ -672,7 +685,7 @@ EXPECTED_INSTALLED=(
     "${INSTALLED_QT_PLUGINS}/kwin/effects/configs/kwin_plasmaplus_config.so"
     "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/metadata.json"
     "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui/main.qml"
-    "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui/Main.qml"
+    "${FAKE_HOME}/.local/share/kwin/effects/plasmaplus/contents/ui/OverviewScene.qml"
     "${FAKE_HOME}/.local/share/plasma/plasmoids/org.plasmaplus.apps/metadata.json"
 )
 for inst_file in "${EXPECTED_INSTALLED[@]}"; do
@@ -690,14 +703,38 @@ fi
 
 BACKUP_DIR="${FAKE_HOME}/.local/share/plasma-plus-extension/backup"
 mkdir -p "${BACKUP_DIR}"
-printf 'RESTORE_TEST_OK=true\n' > "${BACKUP_DIR}/kwinrc.orig"
+printf '[Plugins]\nplasmaplusEnabled=true\noverviewEnabled=true\n\n[Desktops]\nNumber=1\n' > "${BACKUP_DIR}/kwinrc.orig"
+printf '[Desktops]\nNumber=4\n\n[ModifierOnlyShortcuts]\nMeta=x,PlasmaPlusToggle\n\n[Plugins]\nplasmaplusEnabled=true\noverviewEnabled=false\nzoomEnabled=false\nblurEnabled=false\n' > "${FAKE_HOME}/.config/kwinrc"
+printf '[plasmashell]\nactivate application launcher=Meta\\tAlt+F1,Meta\\tAlt+F1,Launcher\n' > "${BACKUP_DIR}/kglobalshortcutsrc.orig"
+printf '[kwin]\nPlasmaPlusToggle=Meta,Meta+W,Toggle\nWindow Close=Alt+F4,Alt+F4,Close\n\n[plasmashell]\nactivate application launcher=Alt+F1,Meta\\tAlt+F1,Launcher\n' > "${FAKE_HOME}/.config/kglobalshortcutsrc"
 
 printf 'y\ny\n' | HOME="${FAKE_HOME}" "${FAKE_HOME}/.local/bin/PlasmaPlus/uninstall.sh"
 
-if [[ ! -f "${FAKE_HOME}/.config/kwinrc" ]] || ! grep -q "RESTORE_TEST_OK=true" "${FAKE_HOME}/.config/kwinrc"; then
-    echo "Error: Backup restore of kwinrc failed during uninstall." >&2
-    exit 1
-fi
+# Only our own changes may be undone; settings changed after the snapshot must survive
+check_line() {
+    if ! grep -qxF -- "$2" "${FAKE_HOME}/.config/$1"; then
+        echo "Error: uninstall.sh: expected '$2' in $1:" >&2
+        cat "${FAKE_HOME}/.config/$1" >&2
+        exit 1
+    fi
+}
+check_no_text() {
+    if grep -qF -- "$2" "${FAKE_HOME}/.config/$1"; then
+        echo "Error: uninstall.sh: unexpected '$2' left in $1:" >&2
+        cat "${FAKE_HOME}/.config/$1" >&2
+        exit 1
+    fi
+}
+check_line kwinrc "Number=4"
+check_line kwinrc "blurEnabled=false"
+check_line kwinrc "overviewEnabled=true"
+check_no_text kwinrc "zoomEnabled"
+check_no_text kwinrc "plasmaplusEnabled"
+check_no_text kwinrc "PlasmaPlusToggle"
+check_line kglobalshortcutsrc "Window Close=Alt+F4,Alt+F4,Close"
+check_line kglobalshortcutsrc 'activate application launcher=Meta\tAlt+F1,Meta\tAlt+F1,Launcher'
+check_no_text kglobalshortcutsrc "PlasmaPlus"
+echo "[OK] uninstall.sh restores only Plasma Plus changes."
 
 MUST_BE_REMOVED=(
     "${INSTALLED_QT_QML}/org/plasmaplus"

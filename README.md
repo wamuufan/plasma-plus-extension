@@ -13,15 +13,16 @@ A native, rootless KWin `SceneEffect` (`declarativescript`) powered by a pure Qt
 - **Live 1D / 2D KWin Virtual Desktop Grid Sync:**
   - Live left/right adjacent workspace side peeks using `WindowHeap` layout, plus full multi-row (`Rows > 1`) KWin virtual desktop grid synchronization.
   - Drag windows onto side peeks or any workspace strip thumbnail, with smooth carousel transitions on desktop switch.
-- **Interactive Real System Dock & Top Bar:**
-  - Displays the real Plasma top bar and dock in Overview (even with Dodge Windows / Auto-Hide enabled) with interactive pointer forwarding.
+- **Real System Dock & Top Bar:**
+  - Displays the real Plasma top bar and dock in Overview (even with Dodge Windows / Auto-Hide enabled).
+  - They are live previews: KWin does not deliver clicks to Plasma panels while a `SceneEffect` is open. Clicking the dock leaves Overview (configurable), and `Meta+1..9` activates dock apps directly.
 - **Multi-Monitor & Fractional Scaling Support:**
   - Properly aligns primary/secondary displays and fractional scale factors without coordinate drift.
 - **Bilingual Locale-Aware Search & App Folders:**
   - Search across localized and English desktop entry names, group apps into custom folders, and persist custom App Grid layouts under `~/.local/share/plasma-plus-extension/`.
 - **Full System Settings KCM (`plasmaplus-settings`):**
   - Customize layout dimensions, gesture behavior, and overview options under **System Settings → Window Management → Plasma Plus**.
-  - **One-Click Quick Setup & Backup/Restore:** Apply recommended KWin/shortcut settings with automatic backup of `kwinrc` and `kglobalshortcutsrc`, and restore them anytime.
+  - **One-Click Quick Setup & Backup/Restore:** Apply recommended KWin/shortcut settings with an automatic snapshot, and undo them anytime. Restoring only touches the settings Plasma Plus changed.
 - **3- & 4-Finger Touchpad Gesture Engine:** Configurable 8-slot touchpad swipe actions (`Desktop ↔ Overview ↔ App Grid`, desktop switching) via `KWinComponents.SwipeGestureHandler` with anti-overshoot cooldown.
 - **Companion Dock Widget (`org.plasmaplus.apps`):** Crisp vector 3×3 App Grid launcher widget for the Plasma panel/dock.
 
@@ -34,7 +35,16 @@ plasma-extension/
 ├── plasmoid/org.plasmaplus.apps/     # Plasma 6 dock App Grid widget
 ├── qml/
 │   ├── main.qml                      # KWin SceneEffect entry point (shortcuts, gestures, SceneView)
-│   ├── Main.qml                      # Single-scene GPU Overview + App Grid UI
+│   ├── OverviewScene.qml             # Per-screen scene: background, palette, input, secondary screens
+│   ├── PrimaryLayer.qml              # Primary screen only (loaded on demand): lays out the parts below
+│   ├── SearchPill.qml                # Search field
+│   ├── SearchResultsPanel.qml        # Search results
+│   ├── WorkspaceStrip.qml            # Virtual desktop thumbnails
+│   ├── WindowCarousel.qml            # Window heaps of all desktops
+│   ├── AppGrid.qml                   # App Grid paging and drag-and-drop
+│   ├── FolderPopup.qml               # Open folder
+│   ├── GridContextMenu.qml           # Right-click menu
+│   ├── SystemPanels.qml              # Real Plasma panels and dock
 │   └── qmldir                          # org.plasmaplus.private QML module descriptor
 ├── scripts/
 │   ├── brand.env                     # Centralized branding & plugin IDs
@@ -52,6 +62,7 @@ plasma-extension/
 │       ├── overviewsettingswidget.h/.cpp
 │       ├── kcm_plasmaplus.cpp/.json
 │       └── kwin_plasmaplus_config.cpp/.json
+├── tests/applistmodel_test.cpp       # App Grid model unit tests (./scripts/build.sh --with-tests)
 ├── INSTALLATION.md
 ├── LICENSE
 └── README.md
@@ -61,7 +72,7 @@ plasma-extension/
 
 Download the **single universal release archive** (`plasma-plus-extension-linux-x86_64.tar.gz`) from [GitHub Releases](../../releases) — no compilers or `-devel` packages required. It works across KDE Plasma 6.3–6.8+ distributions (Debian 13, openSUSE Leap 16.1, Kubuntu 26.04+, Arch Linux, Fedora, and openSUSE Tumbleweed) and survives KWin updates automatically.
 
-`./install.sh` configures `QT_PLUGIN_PATH`, `QML_IMPORT_PATH`, and `QML2_IMPORT_PATH` via both `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh`. See [INSTALLATION.md](INSTALLATION.md) for quick install steps, source build instructions, configuration, and uninstallation.
+`./install.sh` adds its own user directories to `QT_PLUGIN_PATH` and `QML_IMPORT_PATH` via both `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh`. See [INSTALLATION.md](INSTALLATION.md) for quick install steps, source build instructions, configuration, and uninstallation.
 
 ## License
 

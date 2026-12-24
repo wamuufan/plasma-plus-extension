@@ -73,7 +73,7 @@ run_host() {
     echo "========================================"
     (
         cd "${ROOT_DIR}"
-        bash ./scripts/build.sh
+        bash ./scripts/build.sh --with-tests
         bash ./scripts/verify-package.sh --require-runtime --require-opengl "${ARCHIVE_BASENAME}.tar.gz"
     )
 }
@@ -238,7 +238,7 @@ run_universal() {
         cp -a /src/. /tmp/work/
         cd /tmp/work
         rm -rf target *.tar.gz *.tar.gz.sha256
-        bash ./scripts/build.sh
+        bash ./scripts/build.sh --with-tests
         cp -f "${ARCHIVE_FILE}" "${ARCHIVE_FILE}.sha256" /dist/
         bash ./scripts/verify-package.sh --require-runtime --require-opengl "${ARCHIVE_FILE}"
     '

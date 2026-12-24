@@ -520,7 +520,7 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     m_panelsMode->addItem(QStringLiteral("Dock only"), OverviewConfig::DockOnly);
     m_panelsMode->addItem(QStringLiteral("None"), OverviewConfig::NoPanels);
 
-    m_closeOnDockClick = new QCheckBox(QStringLiteral("Exit Overview / App Grid when clicking an app on the dock"), panelsGroup);
+    m_closeOnDockClick = new QCheckBox(QStringLiteral("Exit Overview / App Grid when clicking the dock"), panelsGroup);
     m_closeOnAppGridClick = new QCheckBox(QStringLiteral("Exit Overview / App Grid when clicking an app in App Grid"), panelsGroup);
     m_closeOnMetaNumber = new QCheckBox(QStringLiteral("Exit Overview / App Grid when activating dock apps with Meta+Number"), panelsGroup);
     m_doubleTapMetaApps = new QCheckBox(QStringLiteral("Double-tap Meta opens the App Grid"), panelsGroup);
@@ -706,7 +706,6 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
 
 void OverviewSettingsWidget::refreshIntegrationStatus()
 {
-    emitPlasmaPlusReloadSignal();
     auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
     kwinCfg->reparseConfiguration();
     const KConfigGroup plugins = kwinCfg->group(QStringLiteral("Plugins"));
@@ -860,16 +859,13 @@ void OverviewSettingsWidget::applyQuickSetup()
          QString::fromLatin1(PlasmaPlusBrand::kShortcutAppsText)},
         {metaAKey});
 
+    emitPlasmaPlusReloadSignal();
     refreshIntegrationStatus();
 }
 
 void OverviewSettingsWidget::restoreStockDefaults()
 {
     auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
-
-    const QString cfgDir = userConfigDir();
-    const QString kwinrcPath = cfgDir + QStringLiteral("/kwinrc");
-    const QString shortcutsPath = cfgDir + QStringLiteral("/kglobalshortcutsrc");
 
     const QString backupDir = backupDirPath();
     const QString kwinBackupPath = backupDir + QStringLiteral("/kwinrc.orig");
@@ -878,32 +874,35 @@ void OverviewSettingsWidget::restoreStockDefaults()
 
     const bool hasState = QFileInfo::exists(statePath);
     QSettings state(statePath, QSettings::IniFormat);
-    const bool kwinrcExisted = !hasState || state.value(QStringLiteral("kwinrcExisted"), true).toBool();
-    const bool shortcutsExisted = !hasState || state.value(QStringLiteral("shortcutsExisted"), true).toBool();
 
-    if (QFileInfo::exists(kwinBackupPath)) {
-        QFile::remove(kwinrcPath);
-        QFile::copy(kwinBackupPath, kwinrcPath);
-    } else if (hasState && !kwinrcExisted) {
-        QFile::remove(kwinrcPath);
-    }
-
-    if (QFileInfo::exists(shortcutsBackupPath)) {
-        QFile::remove(shortcutsPath);
-        QFile::copy(shortcutsBackupPath, shortcutsPath);
-    } else if (hasState && !shortcutsExisted) {
-        QFile::remove(shortcutsPath);
-    }
-
+    // Put back only the keys applyQuickSetup() changed. The snapshot can be months old, so copying
+    // the whole file back would discard every unrelated setting changed since.
     kwinCfg->reparseConfiguration();
+    const KSharedConfig::Ptr originalCfg = KSharedConfig::openConfig(kwinBackupPath, KConfig::SimpleConfig);
+    const auto restoreKey = [&](const QString &groupName, const QString &key) {
+        KConfigGroup live = kwinCfg->group(groupName);
+        const KConfigGroup original = originalCfg->group(groupName);
+        if (original.hasKey(key)) {
+            live.writeEntry(key, original.readEntry(key, QString()));
+        } else {
+            live.deleteEntry(key);
+        }
+    };
+    const QString pluginsGroup = QStringLiteral("Plugins");
+    restoreKey(pluginsGroup, QStringLiteral("overviewEnabled"));
+    restoreKey(pluginsGroup, QStringLiteral("windowviewEnabled"));
+    restoreKey(pluginsGroup, QStringLiteral("zoomEnabled"));
+    restoreKey(QStringLiteral("ModifierOnlyShortcuts"), QStringLiteral("Meta"));
+
+    // install.sh enables the effect before the first snapshot, so the snapshot cannot tell us to
+    // turn it off again.
+    kwinCfg->group(pluginsGroup).writeEntry(QString::fromLatin1(PlasmaPlusBrand::kEffectEnabledKey), false);
     KConfigGroup modifierShortcuts = kwinCfg->group(QStringLiteral("ModifierOnlyShortcuts"));
     if (modifierShortcuts.readEntry(QStringLiteral("Meta"), QString())
             .contains(QLatin1String(PlasmaPlusBrand::kShortcutToggle))) {
         modifierShortcuts.deleteEntry(QStringLiteral("Meta"));
-        kwinCfg->sync();
     }
-
-    KSharedConfig::openConfig(QStringLiteral("kglobalshortcutsrc"))->reparseConfiguration();
+    kwinCfg->sync();
 
     callKWinEffectsMethod(QStringLiteral("unloadEffect"), QString::fromLatin1(PlasmaPlusBrand::kEffectId), true);
     callKWinReconfigure(true);
@@ -977,6 +976,16 @@ void OverviewSettingsWidget::restoreStockDefaults()
                             QStringLiteral("next activity"),
                             {QKeySequence(Qt::META | Qt::Key_A)}));
 
+    // Retire the used snapshot so the next setup records the settings of that moment
+    for (const QString &path : {kwinBackupPath, shortcutsBackupPath, statePath}) {
+        if (QFileInfo::exists(path)) {
+            const QString retired = path + QStringLiteral(".restored");
+            QFile::remove(retired);
+            QFile::rename(path, retired);
+        }
+    }
+
+    emitPlasmaPlusReloadSignal();
     refreshIntegrationStatus();
     Q_EMIT integrationRestored();
 }

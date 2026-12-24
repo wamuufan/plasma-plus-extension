@@ -111,6 +111,39 @@ strip_user_env_var() {
     fi
 }
 
+# Print the raw "key=value" line of a KConfig entry; fails if the entry does not exist
+kconfig_get_line() {
+    [[ -f "$1" ]] || return 1
+    CFG_GROUP="[$2]" CFG_KEY="$3" awk '
+        /^\[/ { in_group = ($0 == ENVIRON["CFG_GROUP"]); next }
+        in_group && index($0, ENVIRON["CFG_KEY"] "=") == 1 { print; found = 1; exit }
+        END { exit !found }
+    ' "$1"
+}
+
+# Set (or, with an empty line, delete) one KConfig entry and keep the rest of the file as it is
+kconfig_put_line() {
+    local file="$1" group="$2" key="$3" line="$4" tmp=""
+    [[ -f "${file}" || -n "${line}" ]] || return 0
+    [[ -f "${file}" ]] || : > "${file}"
+    tmp="$(mktemp "${file}.tmp.XXXXXX")"
+    CFG_GROUP="[${group}]" CFG_KEY="${key}" CFG_LINE="${line}" awk '
+        function flush() { if (in_group && !done && ENVIRON["CFG_LINE"] != "") { print ENVIRON["CFG_LINE"]; done = 1 } }
+        /^\[/ { flush(); in_group = ($0 == ENVIRON["CFG_GROUP"]); print; if (in_group) flush(); next }
+        in_group && index($0, ENVIRON["CFG_KEY"] "=") == 1 { next }
+        { print }
+        END { if (!done && ENVIRON["CFG_LINE"] != "") { print ""; print ENVIRON["CFG_GROUP"]; print ENVIRON["CFG_LINE"] } }
+    ' "${file}" > "${tmp}"
+    chmod --reference="${file}" "${tmp}"
+    mv -f "${tmp}" "$(readlink -f -- "${file}")"
+}
+
+restore_entry() {
+    local orig="$1" live="$2" group="$3" key="$4" line=""
+    line="$(kconfig_get_line "${orig}" "${group}" "${key}" || true)"
+    kconfig_put_line "${live}" "${group}" "${key}" "${line}"
+}
+
 REAL_USER_HOME="$(getent passwd "$(id -u)" | cut -d: -f6 2>/dev/null || true)"
 IS_LIVE_USER_SESSION=0
 if [[ -n "${REAL_USER_HOME}" && "${HOME}" == "${REAL_USER_HOME}" && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
@@ -122,23 +155,39 @@ if [[ "${IS_LIVE_USER_SESSION}" -eq 1 ]]; then
     call_kwin_dbus /Effects org.kde.kwin.Effects.unloadEffect "${EFFECT_ID}"
 fi
 
+KWINRC="${HOME}/.config/kwinrc"
+SHORTCUTSRC="${HOME}/.config/kglobalshortcutsrc"
+
 BACKUP_DIR="${HOME}/.local/share/${APP_SLUG}/backup"
-if [[ -d "${BACKUP_DIR}" ]]; then
-    read -r -p "Restore backed-up KDE settings (kwinrc.orig / kglobalshortcutsrc.orig) before uninstalling? [Y/n] " restore_reply
+if [[ -f "${BACKUP_DIR}/kwinrc.orig" || -f "${BACKUP_DIR}/kglobalshortcutsrc.orig" ]]; then
+    read -r -p "Restore the KWin effects and shortcuts that Plasma Plus changed? Other settings are kept. [Y/n] " restore_reply
     restore_reply="${restore_reply:-Y}"
     if [[ "${restore_reply}" =~ ^[Yy]$ ]]; then
         if [[ -f "${BACKUP_DIR}/kwinrc.orig" ]]; then
-            cp "${BACKUP_DIR}/kwinrc.orig" "${HOME}/.config/kwinrc"
-            echo "Restored ${HOME}/.config/kwinrc"
+            for effect_key in overviewEnabled windowviewEnabled zoomEnabled; do
+                restore_entry "${BACKUP_DIR}/kwinrc.orig" "${KWINRC}" Plugins "${effect_key}"
+            done
+            restore_entry "${BACKUP_DIR}/kwinrc.orig" "${KWINRC}" ModifierOnlyShortcuts Meta
+            echo "Restored stock effect settings in ${KWINRC}"
         fi
         if [[ -f "${BACKUP_DIR}/kglobalshortcutsrc.orig" ]]; then
-            cp "${BACKUP_DIR}/kglobalshortcutsrc.orig" "${HOME}/.config/kglobalshortcutsrc"
-            echo "Restored ${HOME}/.config/kglobalshortcutsrc"
-        fi
-        if [[ "${IS_LIVE_USER_SESSION}" -eq 1 ]]; then
-            call_kwin_dbus /KWin org.kde.KWin.reconfigure
+            restore_entry "${BACKUP_DIR}/kglobalshortcutsrc.orig" "${SHORTCUTSRC}" kwin Overview
+            restore_entry "${BACKUP_DIR}/kglobalshortcutsrc.orig" "${SHORTCUTSRC}" plasmashell "activate application launcher"
+            restore_entry "${BACKUP_DIR}/kglobalshortcutsrc.orig" "${SHORTCUTSRC}" plasmashell "next activity"
+            echo "Restored stock shortcuts in ${SHORTCUTSRC}"
         fi
     fi
+fi
+
+# Entries that only make sense while Plasma Plus is installed
+kconfig_put_line "${KWINRC}" Plugins "${EFFECT_ID}Enabled" ""
+if [[ "$(kconfig_get_line "${KWINRC}" ModifierOnlyShortcuts Meta || true)" == *PlasmaPlusToggle* ]]; then
+    kconfig_put_line "${KWINRC}" ModifierOnlyShortcuts Meta ""
+fi
+kconfig_put_line "${SHORTCUTSRC}" kwin PlasmaPlusToggle ""
+kconfig_put_line "${SHORTCUTSRC}" kwin PlasmaPlusApps ""
+if [[ "${IS_LIVE_USER_SESSION}" -eq 1 ]]; then
+    call_kwin_dbus /KWin org.kde.KWin.reconfigure
 fi
 
 for user_qt_plugins in "${HOME}/.local/lib64/qt6/plugins" "${HOME}/.local/lib/qt6/plugins"; do

@@ -344,45 +344,26 @@ mkdir -p \
     "${HOME}/.config/environment.d" \
     "${HOME}/.config/plasma-workspace/env"
 
+# Only our own user directories go into the session environment. Qt always searches its built-in
+# directories as well, and exporting the system Qt 6 paths would make Qt 5 programs and programs
+# that bundle their own Qt load incompatible plugins. QML2_IMPORT_PATH is left alone because Qt 5
+# reads it too.
 cat > "${HOME}/.config/environment.d/${ENV_CONF_NAME}" << EOF
-QT_PLUGIN_PATH=${USER_QT_PLUGINS}:${SYS_QT_PLUGINS}
-QML_IMPORT_PATH=${USER_QT_QML}:${SYS_QT_QML}
-QML2_IMPORT_PATH=${USER_QT_QML}:${SYS_QT_QML}
+QT_PLUGIN_PATH=${USER_QT_PLUGINS}
+QML_IMPORT_PATH=${USER_QT_QML}
 EOF
 
 cat > "${HOME}/.config/plasma-workspace/env/${PLASMA_ENV_SH_NAME}" << EOF
 # Sourced by startplasma-wayland on every Plasma login (including quick relogins).
 case ":\${QT_PLUGIN_PATH:-}:" in
     *:"${USER_QT_PLUGINS}":*) ;;
-    *)
-        if [ -n "\${QT_PLUGIN_PATH:-}" ]; then
-            QT_PLUGIN_PATH="${USER_QT_PLUGINS}:${SYS_QT_PLUGINS}:\${QT_PLUGIN_PATH}"
-        else
-            QT_PLUGIN_PATH="${USER_QT_PLUGINS}:${SYS_QT_PLUGINS}"
-        fi
-        ;;
+    *) QT_PLUGIN_PATH="${USER_QT_PLUGINS}\${QT_PLUGIN_PATH:+:\${QT_PLUGIN_PATH}}" ;;
 esac
 case ":\${QML_IMPORT_PATH:-}:" in
     *:"${USER_QT_QML}":*) ;;
-    *)
-        if [ -n "\${QML_IMPORT_PATH:-}" ]; then
-            QML_IMPORT_PATH="${USER_QT_QML}:${SYS_QT_QML}:\${QML_IMPORT_PATH}"
-        else
-            QML_IMPORT_PATH="${USER_QT_QML}:${SYS_QT_QML}"
-        fi
-        ;;
+    *) QML_IMPORT_PATH="${USER_QT_QML}\${QML_IMPORT_PATH:+:\${QML_IMPORT_PATH}}" ;;
 esac
-case ":\${QML2_IMPORT_PATH:-}:" in
-    *:"${USER_QT_QML}":*) ;;
-    *)
-        if [ -n "\${QML2_IMPORT_PATH:-}" ]; then
-            QML2_IMPORT_PATH="${USER_QT_QML}:${SYS_QT_QML}:\${QML2_IMPORT_PATH}"
-        else
-            QML2_IMPORT_PATH="${USER_QT_QML}:${SYS_QT_QML}"
-        fi
-        ;;
-esac
-export QT_PLUGIN_PATH QML_IMPORT_PATH QML2_IMPORT_PATH
+export QT_PLUGIN_PATH QML_IMPORT_PATH
 EOF
 chmod 644 "${HOME}/.config/plasma-workspace/env/${PLASMA_ENV_SH_NAME}"
 
@@ -402,8 +383,16 @@ install_file_atomic "${BIN_DIR}/qml/${QML_MODULE_REL_DIR}/qmldir" "${USER_QT_QML
 install_file_atomic "${BIN_DIR}/${KCM_SO}" "${USER_QT_PLUGINS}/plasma/kcms/systemsettings_qwidgets/${KCM_SO}" 0755
 install_file_atomic "${BIN_DIR}/${EFFECT_CFG_SO}" "${USER_QT_PLUGINS}/kwin/effects/configs/${EFFECT_CFG_SO}" 0755
 install_file_atomic "${BIN_DIR}/effect/metadata.json" "${HOME}/.local/share/kwin/effects/${EFFECT_ID}/metadata.json" 0644
-install_file_atomic "${BIN_DIR}/effect/contents/ui/main.qml" "${HOME}/.local/share/kwin/effects/${EFFECT_ID}/contents/ui/main.qml" 0644
-install_file_atomic "${BIN_DIR}/effect/contents/ui/Main.qml" "${HOME}/.local/share/kwin/effects/${EFFECT_ID}/contents/ui/Main.qml" 0644
+EFFECT_UI_DIR="${HOME}/.local/share/kwin/effects/${EFFECT_ID}/contents/ui"
+for qml_file in "${BIN_DIR}/effect/contents/ui/"*.qml; do
+    install_file_atomic "${qml_file}" "${EFFECT_UI_DIR}/${qml_file##*/}" 0644
+done
+# Remove scene files from earlier versions that are no longer shipped (e.g. Main.qml)
+for qml_file in "${EFFECT_UI_DIR}/"*.qml; do
+    if [[ ! -e "${BIN_DIR}/effect/contents/ui/${qml_file##*/}" ]]; then
+        rm -f "${qml_file}"
+    fi
+done
 install_file_atomic "${BIN_DIR}/plasmoid/metadata.json" "${HOME}/.local/share/plasma/plasmoids/${PLASMOID_ID}/metadata.json" 0644
 install_file_atomic "${BIN_DIR}/plasmoid/contents/ui/main.qml" "${HOME}/.local/share/plasma/plasmoids/${PLASMOID_ID}/contents/ui/main.qml" 0644
 
@@ -419,45 +408,48 @@ elif command -v kwriteconfig5 >/dev/null 2>&1; then
     kwriteconfig5 --file kwinrc --group Plugins --key "${EFFECT_ID}Enabled" true
 fi
 
+# Put user_dir first and drop the system directory that earlier versions exported
 build_live_path() {
     local current_val="$1"
     local user_dir="$2"
     local sys_dir="$3"
-    if [[ ":${current_val}:" == *":${user_dir}:"* ]]; then
-        printf '%s' "${current_val}"
-    elif [[ -n "${current_val}" ]]; then
-        local out="${user_dir}:${sys_dir}"
-        local -a parts=()
-        local part=""
-        IFS=':' read -r -a parts <<< "${current_val}"
-        for part in "${parts[@]}"; do
-            if [[ -n "${part}" && ":${out}:" != *":${part}:"* ]]; then
-                out="${out}:${part}"
-            fi
-        done
-        printf '%s' "${out}"
-    else
-        printf '%s' "${user_dir}:${sys_dir}"
-    fi
+    local out="${user_dir}"
+    local -a parts=()
+    local part=""
+    IFS=':' read -r -a parts <<< "${current_val}"
+    for part in "${parts[@]}"; do
+        if [[ -n "${part}" && "${part}" != "${sys_dir}" && ":${out}:" != *":${part}:"* ]]; then
+            out="${out}:${part}"
+        fi
+    done
+    printf '%s' "${out}"
 }
 
 REAL_USER_HOME="$(getent passwd "$(id -u)" | cut -d: -f6 2>/dev/null || true)"
 if [[ -n "${REAL_USER_HOME}" && "${HOME}" == "${REAL_USER_HOME}" && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
     LIVE_QT_PLUGIN_PATH="$(build_live_path "${QT_PLUGIN_PATH:-}" "${USER_QT_PLUGINS}" "${SYS_QT_PLUGINS}")"
     LIVE_QML_IMPORT_PATH="$(build_live_path "${QML_IMPORT_PATH:-}" "${USER_QT_QML}" "${SYS_QT_QML}")"
-    LIVE_QML2_IMPORT_PATH="$(build_live_path "${QML2_IMPORT_PATH:-}" "${USER_QT_QML}" "${SYS_QT_QML}")"
+    # Earlier versions exported exactly this value; leave anything else untouched
+    CLEAR_QML2=0
+    if [[ "${QML2_IMPORT_PATH:-}" == "${USER_QT_QML}:${SYS_QT_QML}" ]]; then
+        CLEAR_QML2=1
+    fi
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user set-environment \
             "QT_PLUGIN_PATH=${LIVE_QT_PLUGIN_PATH}" \
-            "QML_IMPORT_PATH=${LIVE_QML_IMPORT_PATH}" \
-            "QML2_IMPORT_PATH=${LIVE_QML2_IMPORT_PATH}" >/dev/null 2>&1 || true
+            "QML_IMPORT_PATH=${LIVE_QML_IMPORT_PATH}" >/dev/null 2>&1 || true
     fi
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         dbus-update-activation-environment --systemd \
             "QT_PLUGIN_PATH=${LIVE_QT_PLUGIN_PATH}" \
-            "QML_IMPORT_PATH=${LIVE_QML_IMPORT_PATH}" \
-            "QML2_IMPORT_PATH=${LIVE_QML2_IMPORT_PATH}" >/dev/null 2>&1 || true
+            "QML_IMPORT_PATH=${LIVE_QML_IMPORT_PATH}" >/dev/null 2>&1 || true
+        if [[ "${CLEAR_QML2}" -eq 1 ]]; then
+            dbus-update-activation-environment --systemd "QML2_IMPORT_PATH=" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ "${CLEAR_QML2}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user unset-environment QML2_IMPORT_PATH >/dev/null 2>&1 || true
     fi
 fi
 

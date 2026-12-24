@@ -10,16 +10,19 @@
   - `~/.local/lib64/qt6/qml/org/plasmaplus/private/libplasmaplusplugin.so` + `qmldir` (or `~/.local/lib/qt6/qml/...` on Debian/Ubuntu/Arch)
   - `~/.local/lib64/qt6/plugins/plasma/kcms/systemsettings_qwidgets/kcm_plasmaplus.so`
   - `~/.local/lib64/qt6/plugins/kwin/effects/configs/kwin_plasmaplus_config.so`
-  - `~/.local/share/kwin/effects/plasmaplus/` (`metadata.json`, `contents/ui/main.qml`, `contents/ui/Main.qml`)
+  - `~/.local/share/kwin/effects/plasmaplus/` (`metadata.json`, `contents/ui/*.qml`)
   - `~/.local/share/plasma/plasmoids/org.plasmaplus.apps/`
-  - `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh` (generated dynamically by `scripts/install.sh` using `$HOME` so `QT_PLUGIN_PATH`, `QML_IMPORT_PATH`, and `QML2_IMPORT_PATH` are set both for `systemd --user` and on every `startplasma-wayland` login, even across quick logout/login when `systemd --user` lingers)
+  - `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh` (generated dynamically by `scripts/install.sh` using `$HOME` so `QT_PLUGIN_PATH` and `QML_IMPORT_PATH` are set both for `systemd --user` and on every `startplasma-wayland` login, even across quick logout/login when `systemd --user` lingers). They contain only our own directories: Qt adds its built-in paths itself, and exporting the system Qt 6 paths breaks Qt 5 and self-bundled Qt programs
   - `~/.local/bin/PlasmaPlus/` + `~/.local/bin/plasmaplus-settings`
 
 ## Declarative SceneEffect Architecture
 
 - **KWin Declarative Script Effect (`src/metadata.json` + `qml/main.qml`):**
   - `src/metadata.json` declares `"X-Plasma-API": "declarativescript"` with `"X-Plasma-MainScript": "ui/main.qml"` and `"X-KDE-ConfigModule": "kwin_plasmaplus_config"`.
-  - `qml/main.qml` instantiates `KWinComponents.SceneEffect`, `OverviewController` (from `org.plasmaplus.private 1.0`), `KWinComponents.ShortcutHandler` (`PlasmaPlusToggle`, `PlasmaPlusApps`), an `Instantiator` managing up to 8 `KWinComponents.SwipeGestureHandler` instances (3 & 4 fingers × Up/Down/Left/Right), and `delegate: Main { ... }` bound to `KWinComponents.SceneView.screen`.
+  - `qml/main.qml` instantiates `KWinComponents.SceneEffect`, `OverviewController` (from `org.plasmaplus.private 1.0`), `KWinComponents.ShortcutHandler` (`PlasmaPlusToggle`, `PlasmaPlusApps`), an `Instantiator` managing up to 8 `KWinComponents.SwipeGestureHandler` instances (3 & 4 fingers × Up/Down/Left/Right), and `delegate: OverviewScene { ... }` bound to `KWinComponents.SceneView.screen`.
+- **Scene files:** `OverviewScene.qml` is created per screen. `PrimaryLayer.qml` and everything inside it sits behind a `Loader` and exists only on the primary screen.
+- **App scanning:** `.desktop` files are scanned on a worker thread after startup. Dock and menu edits only refresh the hidden-app sets. `OverviewController` must apply the grid settings before the first `AppListModel::reload()`.
+- **App launching:** launched processes are moved from KWin's cgroup into their own `app-*.scope` (systemd `StartTransientUnit`), so a compositor restart does not stop them.
 - **Pure Qt6/KF6 QML Plugin (`libplasmaplusplugin.so`):**
   - `src/qmlplugin.cpp` registers `OverviewController` and `AppListModel` under `org.plasmaplus.private 1.0`.
   - Built with `-DQT_NO_VERSION_TAGGING` and zero `libkwin` / `kwin-dev` dependencies so a single `Qt 6.8` build runs across all `Qt 6.8–6.12+` and `KWin 6.3–6.8+` distributions.
@@ -28,7 +31,7 @@
 
 - **System Settings KCM:** `kcm_plasmaplus.so` (`~/.local/lib64/qt6/plugins/plasma/kcms/systemsettings_qwidgets/`) embeds `OverviewSettingsWidget`, reads/writes `kwinrc` group `[Effect-plasmaplus]` via `src/overviewconfig.h`, emits session D-Bus signal `/PlasmaPlus` `org.plasmaplus.Config.ReloadRequested` (reloading `OverviewController` live), and calls `org.kde.KWin` `/Effects` `reconfigureEffect("plasmaplus")`.
 - **Desktop Effects Gear Redirector:** `kwin_plasmaplus_config.so` (`~/.local/lib64/qt6/plugins/kwin/effects/configs/`, referenced via `X-KDE-ConfigModule` in `src/metadata.json`) launches `systemsettings kcm_plasmaplus` on first show / button click and closes its hosting `QDialog` if embedded in one.
-- **One-Click Backup & Restore:** Quick Setup backs up `kwinrc` and `kglobalshortcutsrc` to `~/.local/share/plasma-plus-extension/backup/` before enabling `plasmaplus` and binding `Meta` / `Meta+A`.
+- **One-Click Backup & Restore:** Quick Setup backs up `kwinrc` and `kglobalshortcutsrc` to `~/.local/share/plasma-plus-extension/backup/` before enabling `plasmaplus` and binding `Meta` / `Meta+A`. Restore and `uninstall.sh` read only our own keys from that snapshot and never copy whole files back. A used snapshot is renamed to `*.restored`.
 
 ## Build System & Rootless Sysroot
 
@@ -49,9 +52,11 @@ The build outputs `plasma-plus-extension-linux-x86_64.tar.gz` and `plasma-plus-e
    - Placing *both* `overviewStage` (`primaryHeap`) and `primaryWindowsLayer` inside the *same* `overviewContentGroup` cancels out `overviewContentGroup`'s GPU `Scale`/`Translate` transform inside `mapRectToItem()`, preventing windows from getting stuck shrunk when returning from App Grid to Overview.
 4. **3-Finger Zoom Conflict:** KWin's built-in `zoom` effect listens to 3-finger pinch and misfires on Synaptics touchpads during 3-finger vertical swipes. Keep `zoomEnabled=false` and `overviewEnabled=false` in `kwinrc`.
 5. **Qt 6 Grouped Property Rule:** Never combine `font: Kirigami.Theme.smallFont` with `font.bold: true` on the same `Text` item; assign `font.family`, `font.pointSize`, and `font.bold` individually.
+6. **Passing Context to Child Files:** `Child { container: container }` binds the property to itself. Use a name the child does not have (`sceneRoot`, `layerRoot`, `gridRoot`).
+7. **Editing the Search Text:** Change `controller.searchText`, never `searchInput.text`. An assignment breaks the binding and does not emit `textEdited`.
 
 ## Resolved Architecture Notes
 
-- **Interactive Real System Dock in Overview:** Resolved via `OverviewController` pointer forwarding over dock bounds (`WindowFilterModel.Dock` + `WindowThumbnail`), supporting Dodge Windows / Auto-Hide panels.
+- **Real System Dock in Overview:** Shown with `WindowFilterModel.Dock` + `WindowThumbnail`, including Dodge Windows / Auto-Hide panels. Clicks cannot be forwarded to `plasmashell` while a `SceneEffect` is active (KWin limitation), so a dock click only leaves Overview.
 - **1D / 2D Virtual Desktop Grid Sync:** Resolved with full multi-row (`Rows > 1`) KWin virtual desktop synchronization and live adjacent workspace side peeks.
 - **App Grid Touchpad Scroll & Layout Persistence:** Resolved with horizontal/vertical axis handling, app folders, and persistent JSON layout storage under `~/.local/share/plasma-plus-extension/appgrid-layout.json`.

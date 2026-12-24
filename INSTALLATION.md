@@ -39,7 +39,7 @@ cd plasma-plus-extension-linux-x86_64
 
 *(On unlisted Plasma 6 distributions, run `./install.sh --skip-deps`.)*
 
-4. **Log out and log back in** once so `kwin_wayland` picks up `QT_PLUGIN_PATH`, `QML_IMPORT_PATH`, and `QML2_IMPORT_PATH` from `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh` and loads `org.plasmaplus.private` (if upgrading an existing install, `./install.sh` also propagates these paths to `systemd --user`/D-Bus and reloads the effect automatically).
+4. **Log out and log back in** once so `kwin_wayland` picks up `QT_PLUGIN_PATH` and `QML_IMPORT_PATH` from `~/.config/environment.d/90-plasmaplus-plugins.conf` and `~/.config/plasma-workspace/env/90-plasmaplus-plugins.sh` and loads `org.plasmaplus.private` (if upgrading an existing install, `./install.sh` also updates these paths in `systemd --user`/D-Bus, but the new version is only loaded after you log in again).
 
 ---
 
@@ -83,7 +83,7 @@ sudo pacman -S --needed \
 3. Build the standalone universal release archive:
 
 ```bash
-./scripts/build.sh
+./scripts/build.sh               # add --with-tests to run the unit tests as well
 ```
 
 4. Extract and install from the generated archive:
@@ -104,9 +104,9 @@ cd plasma-plus-extension-linux-x86_64
   ```bash
   plasmaplus-settings
   ```
-  The `plasmaplus` effect is already enabled upon installation and active after relogin (`Meta+W`, `Meta+A`, and touchpad gestures). Optionally click **Apply Recommended Setup** to bind standalone `Meta` and disable conflicting stock KWin effects (an automatic backup of `kwinrc` and `kglobalshortcutsrc` is saved to `~/.local/share/plasma-plus-extension/backup/`).
+  The `plasmaplus` effect is already enabled upon installation and active after relogin (`Meta+W`, `Meta+A`, and touchpad gestures). Optionally click **Apply Recommended Setup** to bind standalone `Meta` and disable conflicting stock KWin effects (a snapshot of `kwinrc` and `kglobalshortcutsrc` is saved to `~/.local/share/plasma-plus-extension/backup/`). **Restore Backed-Up KDE Defaults** turns the effect off and puts back only the effect and shortcut settings that were changed; everything else you configured since is kept.
 - **Uninstall:** Run the installed uninstaller at any time:
   ```bash
   ~/.local/bin/PlasmaPlus/uninstall.sh
   ```
-  The uninstaller unloads the KWin effect, offers to restore your backed-up KDE settings, removes all installed QML module/KCM/effect/plasmoid files, cleans up environment configs, and optionally removes local layout and cache data.
+  The uninstaller unloads the KWin effect, offers to restore the KDE settings that Plasma Plus changed, removes all installed QML module/KCM/effect/plasmoid files, cleans up environment configs, and optionally removes local layout and cache data.

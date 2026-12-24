@@ -5,6 +5,12 @@
 #include <KSharedConfig>
 #include <KShell>
 #include <QCollator>
+#include <QCoreApplication>
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusMetaType>
+#include <QDBusVariant>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -15,20 +21,132 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QPointer>
 #include <QProcess>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QXmlStreamReader>
 #include <algorithm>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <system_error>
 
+// The unit tests point this at an empty location so the host's Flatpak apps stay out of them
+#ifndef PLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR
+#define PLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR "/var/lib/flatpak/exports/share/applications"
+#endif
+
+// D-Bus types for org.freedesktop.systemd1.Manager.StartTransientUnit: a(sv) and a(sa(sv))
+struct SystemdProperty {
+    QString name;
+    QDBusVariant value;
+};
+struct SystemdAuxUnit {
+    QString name;
+    QList<SystemdProperty> properties;
+};
+Q_DECLARE_METATYPE(SystemdProperty)
+Q_DECLARE_METATYPE(SystemdAuxUnit)
+
+static QDBusArgument &operator<<(QDBusArgument &arg, const SystemdProperty &prop)
+{
+    arg.beginStructure();
+    arg << prop.name << prop.value;
+    arg.endStructure();
+    return arg;
+}
+
+static const QDBusArgument &operator>>(const QDBusArgument &arg, SystemdProperty &prop)
+{
+    arg.beginStructure();
+    arg >> prop.name >> prop.value;
+    arg.endStructure();
+    return arg;
+}
+
+static QDBusArgument &operator<<(QDBusArgument &arg, const SystemdAuxUnit &unit)
+{
+    arg.beginStructure();
+    arg << unit.name << unit.properties;
+    arg.endStructure();
+    return arg;
+}
+
+static const QDBusArgument &operator>>(const QDBusArgument &arg, SystemdAuxUnit &unit)
+{
+    arg.beginStructure();
+    arg >> unit.name >> unit.properties;
+    arg.endStructure();
+    return arg;
+}
+
 namespace {
+// Escape a desktop ID for use inside a systemd unit name (same rules as systemd-escape)
+QString escapeUnitName(const QString &input)
+{
+    QString out;
+    const QByteArray bytes = input.toUtf8();
+    for (int i = 0; i < bytes.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(bytes.at(i));
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == ':' || c == '_' || (c == '.' && i > 0);
+        if (plain) {
+            out.append(QLatin1Char(static_cast<char>(c)));
+        } else {
+            out.append(QStringLiteral("\\x%1").arg(static_cast<int>(c), 2, 16, QLatin1Char('0')));
+        }
+    }
+    return out;
+}
+
+// Processes started here are children of kwin_wayland and would share its systemd cgroup, so a
+// compositor restart could take them down. Move each one into its own app scope, as Plasma does.
+// Best effort: without a systemd user manager the call just fails and the app keeps running.
+void moveToAppScope(qint64 pid, const QString &desktopId)
+{
+    if (pid <= 0) {
+        return;
+    }
+    static const bool registered = []() {
+        qDBusRegisterMetaType<SystemdProperty>();
+        qDBusRegisterMetaType<QList<SystemdProperty>>();
+        qDBusRegisterMetaType<SystemdAuxUnit>();
+        qDBusRegisterMetaType<QList<SystemdAuxUnit>>();
+        return true;
+    }();
+    Q_UNUSED(registered);
+
+    QString appId = desktopId;
+    if (appId.endsWith(QLatin1String(".desktop"))) {
+        appId.chop(8);
+    }
+    const QString unitName = QStringLiteral("app-%1-%2.scope")
+                                 .arg(escapeUnitName(appId), QUuid::createUuid().toString(QUuid::Id128));
+    const QList<SystemdProperty> properties = {
+        {QStringLiteral("PIDs"), QDBusVariant(QVariant::fromValue(QList<uint>{static_cast<uint>(pid)}))},
+        {QStringLiteral("Slice"), QDBusVariant(QStringLiteral("app.slice"))},
+        {QStringLiteral("CollectMode"), QDBusVariant(QStringLiteral("inactive-or-failed"))},
+    };
+
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.systemd1"),
+        QStringLiteral("/org/freedesktop/systemd1"),
+        QStringLiteral("org.freedesktop.systemd1.Manager"),
+        QStringLiteral("StartTransientUnit"));
+    msg.setAutoStartService(false);
+    msg << unitName << QStringLiteral("fail")
+        << QVariant::fromValue(properties)
+        << QVariant::fromValue(QList<SystemdAuxUnit>{});
+    QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
+}
+
 QString appletsConfigPath()
 {
     return QDir::homePath() + QStringLiteral("/.config/plasma-org.kde.plasma.desktop-appletsrc");
@@ -143,13 +261,19 @@ AppListModel::AppListModel(QObject *parent)
     : QAbstractListModel(parent)
     , m_watcher(new QFileSystemWatcher(this))
     , m_reloadTimer(new QTimer(this))
+    , m_hiddenAppsTimer(new QTimer(this))
 {
     m_reloadTimer->setSingleShot(true);
     m_reloadTimer->setInterval(250);
-    connect(m_reloadTimer, &QTimer::timeout, this, &AppListModel::reload);
+    connect(m_reloadTimer, &QTimer::timeout, this, &AppListModel::reloadAsync);
 
+    m_hiddenAppsTimer->setSingleShot(true);
+    m_hiddenAppsTimer->setInterval(250);
+    connect(m_hiddenAppsTimer, &QTimer::timeout, this, &AppListModel::refreshHiddenApps);
+
+    // The owner applies the grid settings first and then calls reload(). Loading here would
+    // paginate a saved layout with the default page size and scramble larger grids.
     setupWatchers();
-    reload();
 }
 
 void AppListModel::ensureConfigWatch()
@@ -176,7 +300,7 @@ void AppListModel::setupWatchers()
     const QString home = QDir::homePath();
     const QStringList watchDirs = {
         QStringLiteral("/usr/share/applications"),
-        QStringLiteral("/var/lib/flatpak/exports/share/applications"),
+        QStringLiteral(PLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR),
         home + QStringLiteral("/.local/share/applications"),
         home + QStringLiteral("/.local/share/flatpak/exports/share/applications"),
         menusConfigDirPath(),
@@ -189,13 +313,19 @@ void AppListModel::setupWatchers()
 
     ensureConfigWatch();
 
-    connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
-        m_reloadTimer->start();
+    connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &path) {
+        if (path == menusConfigDirPath()) {
+            ensureConfigWatch();
+            m_hiddenAppsTimer->start();
+        } else {
+            m_reloadTimer->start();
+        }
     });
     connect(m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &) {
         // Re-add watched config file because atomic saves replace its inode.
+        // Panel and menu edits only change which apps are hidden, so no .desktop rescan is needed.
         ensureConfigWatch();
-        m_reloadTimer->start();
+        m_hiddenAppsTimer->start();
     });
 }
 
@@ -262,9 +392,7 @@ void AppListModel::setHideDockedApps(bool hide)
     }
     m_hideDockedApps = hide;
     loadDockedAppIds();
-    normalizeAllPages();
-    rebuildVisibleGrid();
-    notifyGridChanged();
+    relayout();
 }
 
 void AppListModel::setMaxItemsPerPage(int count)
@@ -274,9 +402,7 @@ void AppListModel::setMaxItemsPerPage(int count)
         return;
     }
     m_maxItemsPerPage = clamped;
-    normalizeAllPages();
-    rebuildVisibleGrid();
-    notifyGridChanged();
+    relayout();
 }
 
 void AppListModel::setFreePlacement(bool free)
@@ -285,9 +411,7 @@ void AppListModel::setFreePlacement(bool free)
         return;
     }
     m_freePlacement = free;
-    normalizeAllPages();
-    rebuildVisibleGrid();
-    notifyGridChanged();
+    relayout();
 }
 
 void AppListModel::setFoldersDisabled(bool disabled)
@@ -296,9 +420,15 @@ void AppListModel::setFoldersDisabled(bool disabled)
         return;
     }
     m_foldersDisabled = disabled;
-    normalizeAllPages();
-    rebuildVisibleGrid();
-    notifyGridChanged();
+    relayout();
+}
+
+void AppListModel::relayout()
+{
+    // Re-paginate from the saved layout, not from pages already split for the previous settings.
+    if (m_loaded) {
+        loadAndReconcileLayout();
+    }
 }
 
 int AppListModel::gridCount() const
@@ -313,9 +443,11 @@ int AppListModel::gridCount() const
 void AppListModel::parseDesktopFile(const QString &filePath,
                                     const QString &desktopId,
                                     bool isUserOverrideDir,
-                                    QHash<QString, AppEntry> &byId,
-                                    QSet<QString> &userNoDisplayIds)
+                                    DesktopScan &scan)
 {
+    QHash<QString, AppEntry> &byId = scan.byId;
+    QSet<QString> &userNoDisplayIds = scan.userNoDisplayIds;
+
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return;
@@ -325,6 +457,10 @@ void AppListModel::parseDesktopFile(const QString &filePath,
     bool isApp = false;
     bool isHidden = false;
     bool isNoDisplay = false;
+    bool hasOnlyShowIn = false;
+    QStringList onlyShowIn;
+    QStringList notShowIn;
+    QString tryExec;
     AppEntry entry;
     entry.id = desktopId;
     entry.filePath = filePath;
@@ -373,6 +509,13 @@ void AppListModel::parseDesktopFile(const QString &filePath,
             if (value.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0) {
                 isNoDisplay = true;
             }
+        } else if (key == QStringLiteral("OnlyShowIn")) {
+            hasOnlyShowIn = true;
+            onlyShowIn = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("NotShowIn")) {
+            notShowIn = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("TryExec")) {
+            tryExec = value;
         } else if (key == QStringLiteral("Name")) {
             cName = value;
         } else if (key == QStringLiteral("GenericName")) {
@@ -394,7 +537,7 @@ void AppListModel::parseDesktopFile(const QString &filePath,
             if (lbracket > 0 && key.endsWith(QLatin1Char(']'))) {
                 const QStringView baseKey = QStringView(key).left(lbracket);
                 const QString locTag = key.mid(lbracket + 1, key.size() - lbracket - 2);
-                const int rank = m_localePrefs.indexOf(locTag);
+                const int rank = scan.localePrefs.indexOf(locTag);
                 if (rank >= 0) {
                     if (baseKey == QLatin1String("Name") && rank < bestNameRank) {
                         bestNameRank = rank;
@@ -420,8 +563,17 @@ void AppListModel::parseDesktopFile(const QString &filePath,
 
     const bool hasValidAppFields = isApp && !entry.name.isEmpty() && !entry.execLine.isEmpty();
 
-    if (isHidden) {
-        // Per XDG spec, Hidden=true means deleted/uninstalled.
+    const auto listsCurrentDesktop = [&scan](const QStringList &list) {
+        return std::any_of(scan.currentDesktops.cbegin(), scan.currentDesktops.cend(), [&list](const QString &desktop) {
+            return list.contains(desktop);
+        });
+    };
+    const bool excludedHere = (hasOnlyShowIn && !listsCurrentDesktop(onlyShowIn)) || listsCurrentDesktop(notShowIn);
+    // findExecutable() also checks that an absolute path exists and is executable
+    const bool notInstalled = !tryExec.isEmpty() && QStandardPaths::findExecutable(tryExec).isEmpty();
+
+    if (isHidden || excludedHere || notInstalled) {
+        // Per XDG spec, Hidden=true means deleted/uninstalled; the others are not meant for this desktop/system.
         byId.remove(desktopId);
         userNoDisplayIds.remove(desktopId);
         return;
@@ -443,8 +595,8 @@ void AppListModel::parseDesktopFile(const QString &filePath,
             entry.iconName = QStringLiteral("application-x-executable");
         }
 
-        entry.nameFolded = foldForSearch(entry.name, m_activeLocale);
-        entry.cNameFolded = foldForSearch(cName, m_activeLocale);
+        entry.nameFolded = foldForSearch(entry.name, scan.locale);
+        entry.cNameFolded = foldForSearch(cName, scan.locale);
 
         QStringList searchParts;
         searchParts.reserve(9);
@@ -462,7 +614,7 @@ void AppListModel::parseDesktopFile(const QString &filePath,
         addPart(cComment);
         addPart(cKeywords);
         addPart(desktopId);
-        entry.searchBlob = foldForSearch(searchParts.join(QLatin1Char(' ')), m_activeLocale);
+        entry.searchBlob = foldForSearch(searchParts.join(QLatin1Char(' ')), scan.locale);
 
         byId.insert(desktopId, entry);
     }
@@ -475,18 +627,50 @@ void AppListModel::parseDesktopFile(const QString &filePath,
     }
 }
 
+DesktopScan AppListModel::prepareScan()
+{
+    DesktopScan scan;
+    resolvePlasmaLocalePrefs(scan.localePrefs, scan.locale);
+    scan.currentDesktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(QLatin1Char(':'), Qt::SkipEmptyParts);
+    if (scan.currentDesktops.isEmpty()) {
+        scan.currentDesktops.append(QStringLiteral("KDE"));
+    }
+    return scan;
+}
+
 void AppListModel::reload()
 {
-    resolvePlasmaLocalePrefs(m_localePrefs, m_activeLocale);
+    ++m_scanGeneration; // Drop any older scan still running on a worker thread
+    DesktopScan scan = prepareScan();
+    runScan(scan);
+    applyScan(scan);
+}
 
-    QHash<QString, AppEntry> byId;
-    m_userNoDisplayHiddenIds.clear();
+void AppListModel::reloadAsync()
+{
+    const int generation = ++m_scanGeneration;
+    auto scan = std::make_shared<DesktopScan>(prepareScan());
+    const QPointer<AppListModel> self(this);
+    QThreadPool::globalInstance()->start([self, scan, generation]() {
+        runScan(*scan);
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [self, scan, generation]() {
+                if (self && self->m_scanGeneration == generation) {
+                    self->applyScan(*scan);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
 
+void AppListModel::runScan(DesktopScan &scan)
+{
     // Scan system directories first, then user overrides (including Flatpak exports)
     QStringList dirs = QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation);
     const QString home = QDir::homePath();
     const QString userAppsDir = QDir::cleanPath(home + QStringLiteral("/.local/share/applications"));
-    const QString flatpakSystem = QStringLiteral("/var/lib/flatpak/exports/share/applications");
+    const QString flatpakSystem = QStringLiteral(PLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR);
     const QString flatpakUser = QDir::cleanPath(home + QStringLiteral("/.local/share/flatpak/exports/share/applications"));
     if (!dirs.contains(flatpakSystem)) {
         dirs.append(flatpakSystem);
@@ -507,13 +691,20 @@ void AppListModel::reload()
         while (it.hasNext()) {
             const QString filePath = it.next();
             const QString desktopId = QFileInfo(filePath).fileName();
-            parseDesktopFile(filePath, desktopId, isUserOverrideDir, byId, m_userNoDisplayHiddenIds);
+            parseDesktopFile(filePath, desktopId, isUserOverrideDir, scan);
         }
     }
+}
+
+void AppListModel::applyScan(const DesktopScan &scan)
+{
+    m_localePrefs = scan.localePrefs;
+    m_activeLocale = scan.locale;
+    m_userNoDisplayHiddenIds = scan.userNoDisplayIds;
 
     m_allApps.clear();
-    m_allApps.reserve(byId.size());
-    for (auto it = byId.cbegin(); it != byId.cend(); ++it) {
+    m_allApps.reserve(scan.byId.size());
+    for (auto it = scan.byId.cbegin(); it != scan.byId.cend(); ++it) {
         m_allApps.append(it.value());
     }
 
@@ -537,7 +728,22 @@ void AppListModel::reload()
     loadMenuHiddenAppIds();
     ensureConfigWatch();
     rebuildFiltered();
+    m_loaded = true;
     loadAndReconcileLayout();
+}
+
+void AppListModel::refreshHiddenApps()
+{
+    if (!m_loaded) {
+        return;
+    }
+    const QSet<QString> previousDocked = m_dockedAppIds;
+    const QSet<QString> previousMenuHidden = m_menuHiddenAppIds;
+    loadDockedAppIds();
+    loadMenuHiddenAppIds();
+    if (m_dockedAppIds != previousDocked || m_menuHiddenAppIds != previousMenuHidden) {
+        loadAndReconcileLayout();
+    }
 }
 
 void AppListModel::rebuildFiltered()
@@ -661,11 +867,21 @@ bool AppListModel::launchEntry(const AppEntry &entry)
         const QString termApp = generalGroup.readEntry(QStringLiteral("TerminalApplication"), QStringLiteral("konsole"));
         QStringList termArgs = {QStringLiteral("-e")};
         termArgs.append(expandedArgs);
-        return QProcess::startDetached(termApp, termArgs, workDir);
+        qint64 termPid = 0;
+        const bool termStarted = QProcess::startDetached(termApp, termArgs, workDir, &termPid);
+        if (termStarted) {
+            moveToAppScope(termPid, entry.id);
+        }
+        return termStarted;
     }
 
     const QString program = expandedArgs.takeFirst();
-    return QProcess::startDetached(program, expandedArgs, workDir);
+    qint64 pid = 0;
+    const bool started = QProcess::startDetached(program, expandedArgs, workDir, &pid);
+    if (started) {
+        moveToAppScope(pid, entry.id);
+    }
+    return started;
 }
 
 bool AppListModel::launchAt(int row)
@@ -1198,15 +1414,22 @@ void AppListModel::loadAndReconcileLayout()
     QSet<QString> placedAppIds;
     QSet<QString> usedFolderIds;
 
+    const auto appendEmptySlot = [](QVector<GridItem> &page) {
+        page.append(GridItem{false, QString(), true});
+    };
+
     auto parseItemIntoPage = [&](const QJsonObject &obj, QVector<GridItem> &targetPage) {
         const QString type = obj.value(QStringLiteral("type")).toString();
         if (type == QStringLiteral("empty")) {
-            targetPage.append(GridItem{false, QString(), true});
+            appendEmptySlot(targetPage);
         } else if (type == QStringLiteral("app")) {
             const QString appId = obj.value(QStringLiteral("id")).toString();
             if (!appId.isEmpty() && m_appIndexById.contains(appId) && !placedAppIds.contains(appId)) {
                 placedAppIds.insert(appId);
                 targetPage.append(GridItem{false, appId, false});
+            } else if (m_freePlacement) {
+                // Keep the slot of an uninstalled app free so its neighbours stay where they were
+                appendEmptySlot(targetPage);
             }
         } else if (type == QStringLiteral("folder")) {
             QString folderId = obj.value(QStringLiteral("id")).toString().trimmed();
@@ -1232,6 +1455,8 @@ void AppListModel::loadAndReconcileLayout()
                 usedFolderIds.insert(folderId);
                 m_folders.insert(folderId, FolderEntry{folderId, folderName, validApps});
                 targetPage.append(GridItem{true, folderId, false});
+            } else if (m_freePlacement) {
+                appendEmptySlot(targetPage);
             }
         }
     };
@@ -1239,6 +1464,14 @@ void AppListModel::loadAndReconcileLayout()
     QFile file(layoutFilePath());
     if (file.open(QIODevice::ReadOnly)) {
         const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+        if (!doc.object().value(QStringLiteral("pages")).isArray()
+            && !doc.object().value(QStringLiteral("items")).isArray()) {
+            // The next save replaces this file, so keep a copy of whatever the user had.
+            const QString backupPath = layoutFilePath() + QStringLiteral(".bak");
+            QFile::remove(backupPath);
+            QFile::copy(layoutFilePath(), backupPath);
+            qWarning("Plasma Plus: unreadable App Grid layout, copied to %s", qPrintable(backupPath));
+        }
         if (doc.isObject()) {
             const QJsonObject rootObj = doc.object();
             if (rootObj.contains(QStringLiteral("pages")) && rootObj.value(QStringLiteral("pages")).isArray()) {

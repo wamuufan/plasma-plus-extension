@@ -28,6 +28,15 @@ struct AppEntry {
     bool terminal = false;
 };
 
+// Everything a .desktop scan needs or produces, so scanning can run off the compositor thread.
+struct DesktopScan {
+    QStringList localePrefs;
+    QLocale locale;
+    QStringList currentDesktops;
+    QHash<QString, AppEntry> byId;
+    QSet<QString> userNoDisplayIds;
+};
+
 struct FolderEntry {
     QString id;
     QString name;
@@ -90,7 +99,10 @@ public:
     int pageCount() const { return qMax(1, static_cast<int>(m_visiblePages.size())); }
     int layoutRevision() const { return m_layoutRevision; }
 
+    // Synchronous rescan. Call once after the page size / placement settings are known.
     Q_INVOKABLE void reload();
+    // Rescans on a worker thread and applies the result on the model's thread.
+    void reloadAsync();
     Q_INVOKABLE bool launchAt(int row);
     Q_INVOKABLE QVariantMap get(int row) const;
 
@@ -121,11 +133,15 @@ Q_SIGNALS:
     void gridLayoutChanged();
 
 private:
-    void parseDesktopFile(const QString &filePath,
-                          const QString &desktopId,
-                          bool isUserOverrideDir,
-                          QHash<QString, AppEntry> &byId,
-                          QSet<QString> &userNoDisplayIds);
+    static DesktopScan prepareScan();
+    static void runScan(DesktopScan &scan);
+    static void parseDesktopFile(const QString &filePath,
+                                 const QString &desktopId,
+                                 bool isUserOverrideDir,
+                                 DesktopScan &scan);
+    void applyScan(const DesktopScan &scan);
+    void refreshHiddenApps();
+    void relayout();
     bool launchEntry(const AppEntry &entry);
     void rebuildFiltered();
 
@@ -171,4 +187,7 @@ private:
 
     QFileSystemWatcher *m_watcher = nullptr;
     QTimer *m_reloadTimer = nullptr;
+    QTimer *m_hiddenAppsTimer = nullptr;
+    int m_scanGeneration = 0;
+    bool m_loaded = false;
 };

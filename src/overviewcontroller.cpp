@@ -48,7 +48,9 @@ OverviewController::OverviewController(QObject *parent)
         }
     });
 
+    // Settings first: the model paginates the saved layout with the configured grid size
     loadSystemSettings();
+    m_appsModel->reload();
 
     QDBusConnection::sessionBus().connect(
         QStringLiteral("org.kde.kglobalaccel"),
@@ -215,7 +217,7 @@ void OverviewController::loadSystemSettings()
 void OverviewController::reloadConfiguration()
 {
     loadSystemSettings();
-    m_appsModel->reload();
+    m_appsModel->reloadAsync();
 }
 
 void OverviewController::setOverviewFactor(qreal factor)
@@ -1056,7 +1058,6 @@ void OverviewController::dismissIfLockedOrLocking()
 void OverviewController::realDeactivate()
 {
     setWindowDragActive(false);
-    m_dockClickTimer.invalidate();
     m_metaNumberTimer.invalidate();
     m_swipeEndTimer->stop();
     m_swipeTarget = SwipeTarget::None;
@@ -1138,7 +1139,6 @@ void OverviewController::handleAppsShortcut()
     if (screenLocked()) {
         return;
     }
-    m_dockClickTimer.invalidate();
     m_metaNumberTimer.invalidate();
     if (!m_sceneVisible || !m_overviewActive) {
         m_appsOpenedDirectly = true;
@@ -1299,23 +1299,15 @@ void OverviewController::handleScreenSaverActiveChanged(bool active)
 
 bool OverviewController::consumeTaskActivationCloseTrigger(qint64 maxElapsedMs, bool *outTriggered)
 {
-    const bool dockTriggered = m_dockClickTimer.isValid() && m_dockClickTimer.elapsed() < maxElapsedMs;
     const bool metaTriggered = m_metaNumberTimer.isValid() && m_metaNumberTimer.elapsed() < maxElapsedMs;
-    if (!dockTriggered && !metaTriggered) {
-        if (outTriggered) {
-            *outTriggered = false;
-        }
+    if (outTriggered) {
+        *outTriggered = metaTriggered;
+    }
+    if (!metaTriggered) {
         return false;
     }
-    if (outTriggered) {
-        *outTriggered = true;
-    }
-    m_dockClickTimer.invalidate();
     m_metaNumberTimer.invalidate();
-    if (dockTriggered && metaTriggered) {
-        return m_cfg.closeOnDockClick || m_cfg.closeOnMetaNumber;
-    }
-    return dockTriggered ? m_cfg.closeOnDockClick : m_cfg.closeOnMetaNumber;
+    return m_cfg.closeOnMetaNumber;
 }
 
 void OverviewController::notifyNormalWindowActivated()

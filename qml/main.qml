@@ -256,7 +256,7 @@ KWinComponents.SceneEffect {
         }
     }
 
-    delegate: Main {
+    delegate: OverviewScene {
         controller: ctrl
         targetScreen: KWinComponents.SceneView.screen
         isPrimaryScreen: (KWinComponents.Workspace.screenOrder && KWinComponents.Workspace.screenOrder.length > 0)

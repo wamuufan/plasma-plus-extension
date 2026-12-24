@@ -9,6 +9,7 @@ SRC_DIR="${ROOT_DIR}/src"
 source "${SCRIPT_DIR}/brand.env"
 
 TARGET_LABEL="${TARGET_LABEL:-}"
+RUN_TESTS=0
 
 usage() {
     cat << 'EOF'
@@ -19,6 +20,7 @@ and package a release tarball.
 
 Options:
   --target <label>   Set target archive label (e.g. tumbleweed, debian13)
+  --with-tests       Also build and run the unit tests in tests/
   -h, --help         Show this help message and exit
 EOF
 }
@@ -32,6 +34,10 @@ while [[ $# -gt 0 ]]; do
             fi
             TARGET_LABEL="$2"
             shift 2
+            ;;
+        --with-tests)
+            RUN_TESTS=1
+            shift
             ;;
         -h|--help)
             usage
@@ -276,6 +282,22 @@ g++ -std=c++20 -O2 -fPIC -shared \
     "${SYS_LIBDIR}/libQt6Core.so.6" \
     -o "${BIN_STAGE}/qml/${QML_MODULE_REL_DIR}/${QML_PLUGIN_SO}"
 
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    echo "Building and running unit tests..."
+    g++ -std=c++20 -O1 -fPIC \
+        '-DPLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR="/nonexistent/flatpak/applications"' \
+        "${QML_INC_FLAGS[@]}" \
+        "${ROOT_DIR}/tests/applistmodel_test.cpp" \
+        "${SRC_DIR}/applistmodel.cpp" \
+        "${BUILD_DIR}/moc_applistmodel.cpp" \
+        "${SYS_LIBDIR}/libKF6CoreAddons.so.6" \
+        "${SYS_LIBDIR}/libKF6ConfigCore.so.6" \
+        "${SYS_LIBDIR}/libQt6DBus.so.6" \
+        "${SYS_LIBDIR}/libQt6Core.so.6" \
+        -o "${BUILD_DIR}/applistmodel_test"
+    "${BUILD_DIR}/applistmodel_test"
+fi
+
 KCM_INC_FLAGS=(
     -I"${SRC_DIR}"
     -I"${SRC_DIR}/kcm"
@@ -418,8 +440,9 @@ echo "Staging release package contents..."
 cp "${SCRIPT_DIR}/brand.env" "${BIN_STAGE}/brand.env"
 cp "${ROOT_DIR}/qml/qmldir" "${BIN_STAGE}/qml/${QML_MODULE_REL_DIR}/qmldir"
 cp "${SRC_DIR}/metadata.json" "${BIN_STAGE}/effect/metadata.json"
-cp "${ROOT_DIR}/qml/main.qml" "${BIN_STAGE}/effect/contents/ui/main.qml"
-cp "${ROOT_DIR}/qml/Main.qml" "${BIN_STAGE}/effect/contents/ui/Main.qml"
+cp "${ROOT_DIR}/qml/"*.qml "${BIN_STAGE}/effect/contents/ui/"
+# Main.qml was renamed to OverviewScene.qml; ignore a leftover copy in older checkouts
+rm -f "${BIN_STAGE}/effect/contents/ui/Main.qml"
 cp "${ROOT_DIR}/plasmoid/${PLASMOID_ID}/metadata.json" "${BIN_STAGE}/plasmoid/metadata.json"
 cp "${ROOT_DIR}/plasmoid/${PLASMOID_ID}/contents/ui/main.qml" "${BIN_STAGE}/plasmoid/contents/ui/main.qml"
 cp "${SCRIPT_DIR}/uninstall.sh" "${BIN_STAGE}/uninstall.sh"
@@ -481,9 +504,9 @@ fi
 
 if [[ ":${QT_PLUGIN_PATH:-}:" != *":${USER_QT_PLUGINS}:"* ]]; then
     if [[ -n "${QT_PLUGIN_PATH:-}" ]]; then
-        export QT_PLUGIN_PATH="${USER_QT_PLUGINS}:${SYS_QT_PLUGINS}:${QT_PLUGIN_PATH}"
+        export QT_PLUGIN_PATH="${USER_QT_PLUGINS}:${QT_PLUGIN_PATH}"
     else
-        export QT_PLUGIN_PATH="${USER_QT_PLUGINS}:${SYS_QT_PLUGINS}"
+        export QT_PLUGIN_PATH="${USER_QT_PLUGINS}"
     fi
 fi
 
