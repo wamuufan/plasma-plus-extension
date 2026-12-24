@@ -131,6 +131,11 @@ jobs:
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
           else
+            PREVIOUS="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName' || true)"
+            if [[ -n "${PREVIOUS}" ]]; then
+              printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+                "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${PREVIOUS}" "${TAG}" >> "${NOTES_FILE}"
+            fi
             gh release create "${TAG}" "${ASSETS[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \

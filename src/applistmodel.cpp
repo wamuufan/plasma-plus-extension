@@ -385,6 +385,18 @@ void AppListModel::setFilterText(const QString &text)
     rebuildFiltered();
 }
 
+void AppListModel::setSearchOptions(int maxResults, bool includeHidden)
+{
+    if (m_searchMaxResults == maxResults && m_searchHiddenApps == includeHidden) {
+        return;
+    }
+    m_searchMaxResults = maxResults;
+    m_searchHiddenApps = includeHidden;
+    if (!m_filterText.isEmpty()) {
+        rebuildFiltered();
+    }
+}
+
 void AppListModel::setHideDockedApps(bool hide)
 {
     if (m_hideDockedApps == hide) {
@@ -762,6 +774,10 @@ void AppListModel::rebuildFiltered()
         QVector<int> secondary;
         for (int i = 0; i < m_allApps.size(); ++i) {
             const AppEntry &app = m_allApps.at(i);
+            // Pinned apps stay searchable; only entries the user hid in the menu are affected
+            if (!m_searchHiddenApps && (m_menuHiddenAppIds.contains(app.id) || m_userNoDisplayHiddenIds.contains(app.id))) {
+                continue;
+            }
             if (app.nameFolded.startsWith(needle)
                 || (!app.cNameFolded.isEmpty() && app.cNameFolded.startsWith(needle))) {
                 m_filteredIndices.append(i);
@@ -770,6 +786,9 @@ void AppListModel::rebuildFiltered()
             }
         }
         m_filteredIndices.append(secondary);
+        if (m_searchMaxResults > 0 && m_filteredIndices.size() > m_searchMaxResults) {
+            m_filteredIndices.resize(m_searchMaxResults);
+        }
     }
 
     endResetModel();

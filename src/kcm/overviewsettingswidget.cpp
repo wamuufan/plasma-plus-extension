@@ -15,26 +15,33 @@
 #include <QDBusReply>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
-#include <QFrame>
-#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStandardPaths>
-#include <QTabWidget>
+#include <QStyle>
+#include <QToolButton>
 #include <QVBoxLayout>
-#include <QtMath>
 #include <array>
 #include <filesystem>
 #include <system_error>
+
+using Cfg = OverviewConfig::OverviewConfig;
 
 struct KdeKeySequence {
     std::array<int, 4> keys{0, 0, 0, 0};
@@ -265,443 +272,715 @@ void callKWinReconfigure(bool sync = false)
 
 } // namespace
 
+
+// ---------------------------------------------------------------------------------------------
+// Row builders. A row reads and writes one option of the schema in overviewconfig.h; range, reset
+// button, search and visibility follow from that.
+// ---------------------------------------------------------------------------------------------
+
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addRow(const char *key, const QString &label, QWidget *field)
+{
+    auto *line = new QWidget(m_form->parentWidget());
+    auto *lineLayout = new QHBoxLayout(line);
+    lineLayout->setContentsMargins(0, 0, 0, 0);
+    lineLayout->addWidget(field);
+
+    auto *reset = new QToolButton(line);
+    reset->setAutoRaise(true);
+    reset->setIcon(QIcon::fromTheme(QStringLiteral("edit-undo"), style()->standardIcon(QStyle::SP_ArrowBack)));
+    reset->setToolTip(QStringLiteral("Reset to default"));
+    reset->setAccessibleName(QStringLiteral("Reset %1 to default").arg(label));
+    QSizePolicy policy = reset->sizePolicy();
+    policy.setRetainSizeWhenHidden(true);
+    reset->setSizePolicy(policy);
+    lineLayout->addWidget(reset);
+    lineLayout->addStretch(1);
+
+    const bool isCheck = qobject_cast<QCheckBox *>(field) != nullptr;
+    m_form->addRow(isCheck ? QString() : label + QLatin1Char(':'), line);
+    field->setAccessibleName(label);
+
+    Row row;
+    row.page = m_pages.size() - 1;
+    row.section = m_sections.size() - 1;
+    row.form = m_form;
+    row.line = line;
+    row.field = field;
+    row.reset = reset;
+    row.key = QString::fromLatin1(key);
+    row.searchText = (label + QLatin1Char(' ') + m_sections.last().title + QLatin1Char(' ') + m_pages.last().title).toLower();
+    m_rows.append(row);
+
+    const int index = m_rows.size() - 1;
+    connect(reset, &QToolButton::clicked, this, [this, index]() {
+        m_rows.at(index).load(Cfg{});
+        onEdited();
+    });
+    return m_rows.last();
+}
+
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addCheck(bool Cfg::*member, const QString &label)
+{
+    const char *key = nullptr;
+    for (const auto &f : OverviewConfig::kBoolFields) {
+        if (f.member == member) {
+            key = f.key;
+        }
+    }
+    auto *box = new QCheckBox(label, m_form->parentWidget());
+    connect(box, &QCheckBox::toggled, this, &OverviewSettingsWidget::onEdited);
+    Row &row = addRow(key, label, box);
+    row.load = [box, member](const Cfg &cfg) { box->setChecked(cfg.*member); };
+    row.store = [box, member](Cfg &cfg) { cfg.*member = box->isChecked(); };
+    row.isDefault = [member](const Cfg &cfg) { return cfg.*member == Cfg{}.*member; };
+    return row;
+}
+
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addChoice(int Cfg::*member, const QString &label, const QList<Choice> &choices)
+{
+    const char *key = optionKey(member);
+    auto *combo = new QComboBox(m_form->parentWidget());
+    for (const Choice &choice : choices) {
+        combo->addItem(choice.text, choice.value);
+    }
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    combo->setMinimumWidth(220);
+    keepWheelForScrolling(combo);
+    connect(combo, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::onEdited);
+    Row &row = addRow(key, label, combo);
+    for (const Choice &choice : choices) {
+        row.searchText += QLatin1Char(' ') + choice.text.toLower();
+    }
+    row.load = [combo, member](const Cfg &cfg) { combo->setCurrentIndex(qMax(0, combo->findData(cfg.*member))); };
+    row.store = [combo, member](Cfg &cfg) { cfg.*member = combo->currentData().toInt(); };
+    row.isDefault = [member](const Cfg &cfg) { return cfg.*member == Cfg{}.*member; };
+    return row;
+}
+
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addNumber(int Cfg::*member, const QString &label, const QString &suffix, int step, const QString &zeroText)
+{
+    const OverviewConfig::IntField *field = intField(member);
+    auto *box = new QWidget(m_form->parentWidget());
+    auto *layout = new QHBoxLayout(box);
+    layout->setContentsMargins(0, 0, 0, 0);
+
+    auto *spin = new QSpinBox(box);
+    spin->setRange(field->min, field->max);
+    spin->setSingleStep(step);
+    spin->setSuffix(suffix);
+    spin->setSpecialValueText(zeroText);
+    spin->setMinimumWidth(110);
+    keepWheelForScrolling(spin);
+    box->setFocusProxy(spin);
+
+    // A slider helps for wide ranges; small counts are quicker with the arrows
+    if (zeroText.isEmpty() && field->max - field->min > 12) {
+        auto *slider = new QSlider(Qt::Horizontal, box);
+        slider->setRange(field->min, field->max);
+        slider->setSingleStep(step);
+        slider->setPageStep(step * 5);
+        slider->setFixedWidth(180);
+        slider->setAccessibleName(label);
+        keepWheelForScrolling(slider);
+        connect(slider, &QSlider::valueChanged, spin, &QSpinBox::setValue);
+        connect(spin, &QSpinBox::valueChanged, slider, &QSlider::setValue);
+        layout->addWidget(slider);
+    }
+    layout->addWidget(spin);
+
+    connect(spin, &QSpinBox::valueChanged, this, &OverviewSettingsWidget::onEdited);
+    Row &row = addRow(field->key, label, box);
+    spin->setAccessibleName(label);
+    row.load = [spin, member](const Cfg &cfg) { spin->setValue(cfg.*member); };
+    row.store = [spin, member](Cfg &cfg) { cfg.*member = spin->value(); };
+    row.isDefault = [member](const Cfg &cfg) { return cfg.*member == Cfg{}.*member; };
+    return row;
+}
+
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addDecimal(double Cfg::*member, const QString &label, double displayFactor, const QString &suffix, double step, int decimals)
+{
+    const OverviewConfig::DoubleField *field = nullptr;
+    for (const auto &f : OverviewConfig::kDoubleFields) {
+        if (f.member == member) {
+            field = &f;
+        }
+    }
+    auto *spin = new QDoubleSpinBox(m_form->parentWidget());
+    spin->setDecimals(decimals);
+    spin->setRange(field->min * displayFactor, field->max * displayFactor);
+    spin->setSingleStep(step);
+    spin->setSuffix(suffix);
+    spin->setMinimumWidth(110);
+    keepWheelForScrolling(spin);
+    connect(spin, &QDoubleSpinBox::valueChanged, this, &OverviewSettingsWidget::onEdited);
+    Row &row = addRow(field->key, label, spin);
+    row.load = [spin, member, displayFactor](const Cfg &cfg) { spin->setValue(cfg.*member * displayFactor); };
+    row.store = [spin, member, displayFactor](Cfg &cfg) { cfg.*member = spin->value() / displayFactor; };
+    row.isDefault = [member](const Cfg &cfg) { return qAbs(cfg.*member - Cfg{}.*member) < 0.0005; };
+    return row;
+}
+
+const char *OverviewSettingsWidget::optionKey(int Cfg::*member)
+{
+    for (const auto &f : OverviewConfig::kEdgeFields) {
+        if (f.member == member) {
+            return f.key;
+        }
+    }
+    return intField(member)->key;
+}
+
+const OverviewConfig::IntField *OverviewSettingsWidget::intField(int Cfg::*member)
+{
+    for (const auto &f : OverviewConfig::kIntFields) {
+        if (f.member == member) {
+            return &f;
+        }
+    }
+    qFatal("Plasma Plus: option missing from the schema");
+}
+
+void OverviewSettingsWidget::keepWheelForScrolling(QWidget *widget)
+{
+    // Scrolling the page must not change a value the pointer happens to pass over
+    widget->setFocusPolicy(Qt::StrongFocus);
+    widget->installEventFilter(this);
+}
+
+bool OverviewSettingsWidget::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::Wheel) {
+        auto *widget = qobject_cast<QWidget *>(watched);
+        if (widget && !widget->hasFocus()) {
+            event->ignore();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void OverviewSettingsWidget::addPage(const QString &title, const QString &icon)
+{
+    auto *scroll = new QScrollArea(m_stack);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto *content = new QWidget(scroll);
+    m_pageLayout = new QVBoxLayout(content);
+    m_form = new QFormLayout();
+    m_form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    m_form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_form->setFormAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    // The form needs a widget as parent for the rows created before it is laid out
+    auto *formHost = new QWidget(content);
+    formHost->setLayout(m_form);
+    m_pageLayout->addWidget(formHost);
+    m_pageLayout->addStretch(1);
+    scroll->setWidget(content);
+    m_stack->addWidget(scroll);
+
+    auto *item = new QListWidgetItem(QIcon::fromTheme(icon), title, m_nav);
+    item->setSizeHint(QSize(0, 34));
+    m_pages.append(Page{title, item});
+}
+
+void OverviewSettingsWidget::addSection(const QString &title)
+{
+    auto *heading = new QLabel(title, m_form->parentWidget());
+    QFont font = heading->font();
+    font.setBold(true);
+    heading->setFont(font);
+    heading->setContentsMargins(0, m_form->rowCount() > 0 ? 18 : 6, 0, 4);
+    m_form->addRow(heading);
+    m_sections.append(Section{title, m_form, heading});
+}
+
+QLabel *OverviewSettingsWidget::addNote(const QString &text)
+{
+    auto *note = new QLabel(text, m_form->parentWidget());
+    note->setWordWrap(true);
+    note->setMinimumWidth(320);
+    note->setMaximumWidth(460);
+    note->setForegroundRole(QPalette::PlaceholderText);
+    m_form->addRow(QString(), note);
+    m_sections.last().extras.append(note);
+    return note;
+}
+
+QPushButton *OverviewSettingsWidget::addButton(const QString &text, const QString &icon)
+{
+    auto *button = new QPushButton(QIcon::fromTheme(icon), text, m_form->parentWidget());
+    m_form->addRow(QString(), button);
+    m_sections.last().extras.append(button);
+    return button;
+}
+
+// ---------------------------------------------------------------------------------------------
+
 OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     : QWidget(parent)
 {
-    auto *rootLayout = new QVBoxLayout(this);
+    using namespace OverviewConfig;
+    const auto tr_ = [](const char *text) { return QString::fromUtf8(text); };
+    const QString pct = QStringLiteral(" %");
+    const QString px = QStringLiteral(" px");
+    const QString ms = QStringLiteral(" ms");
 
-    // Quick System Integration banner (above tabs so setup/backup is immediately accessible)
-    auto *integrationGroup = new QGroupBox(QStringLiteral("Quick System Integration"), this);
-    auto *integrationLayout = new QVBoxLayout(integrationGroup);
+    auto *root = new QHBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
 
-    m_integrationStatusLabel = new QLabel(integrationGroup);
-    m_integrationStatusLabel->setObjectName(QStringLiteral("integrationStatusLabel"));
-    m_integrationStatusLabel->setWordWrap(true);
-    integrationLayout->addWidget(m_integrationStatusLabel);
+    auto *side = new QVBoxLayout();
+    m_search = new QLineEdit(this);
+    m_search->setPlaceholderText(tr_("Search settings"));
+    m_search->setClearButtonEnabled(true);
+    m_search->setObjectName(QStringLiteral("settingsSearch"));
+    m_nav = new QListWidget(this);
+    m_nav->setObjectName(QStringLiteral("settingsPages"));
+    m_nav->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_nav->setIconSize(QSize(22, 22));
+    m_advanced = new QCheckBox(tr_("Show advanced options"), this);
+    m_advanced->setObjectName(QStringLiteral("showAdvanced"));
+    side->addWidget(m_search);
+    side->addWidget(m_nav, 1);
+    side->addWidget(m_advanced);
+    auto *sideHost = new QWidget(this);
+    side->setContentsMargins(0, 0, 0, 0);
+    sideHost->setLayout(side);
+    sideHost->setFixedWidth(205);
+    root->addWidget(sideHost);
 
-    auto *btnRow = new QHBoxLayout();
-    m_applyQuickSetupBtn = new QPushButton(
-        QStringLiteral("Apply Recommended Setup (Enable + Bind Meta + Disable Conflicting Effects)"),
-        integrationGroup);
+    m_stack = new QStackedWidget(this);
+    m_noResults = new QLabel(tr_("No matching settings"), this);
+    m_noResults->setAlignment(Qt::AlignCenter);
+    m_noResults->hide();
+    root->addWidget(m_stack, 1);
+    root->addWidget(m_noResults, 1);
+
+    const QList<Choice> alignH = {{tr_("Center"), AlignCenter}, {tr_("Left"), AlignStart}, {tr_("Right"), AlignEnd}};
+    const QList<Choice> alignV = {{tr_("Center"), AlignCenter}, {tr_("Top"), AlignStart}, {tr_("Bottom"), AlignEnd}};
+
+    // --- Setup -------------------------------------------------------------------------------
+    addPage(tr_("Setup"), QStringLiteral("configure"));
+    buildSetupPage();
+
+    // --- Overview ----------------------------------------------------------------------------
+    addPage(tr_("Overview"), QStringLiteral("preferences-system-windows"));
+    addSection(tr_("Windows"));
+    addCheck(&Cfg::showWindowTitles, tr_("Show window titles"));
+    addCheck(&Cfg::showWindowCloseButtons, tr_("Show close buttons"));
+    addCheck(&Cfg::showMinimizedWindows, tr_("Include minimized windows"));
+    addNumber(&Cfg::windowHeapPadding, tr_("Space between windows"), px, 2);
+    addCheck(&Cfg::showStageFrame, tr_("Show a frame behind the windows")).advanced = true;
+    addSection(tr_("Background"));
+    addChoice(&Cfg::backdropClickAction, tr_("Clicking empty space"),
+              {{tr_("Returns to the desktop"), BackdropExitToDesktop},
+               {tr_("Goes back one step"), BackdropStepBack},
+               {tr_("Does nothing"), BackdropDisabled}});
+    addSection(tr_("Dragging windows"));
+    addNumber(&Cfg::dragWindowScalePct, tr_("Size while dragging"), pct, 5).advanced = true;
+    addNumber(&Cfg::dragWindowOpacityPct, tr_("Opacity while dragging"), pct, 5).advanced = true;
+
+    // --- Desktops ----------------------------------------------------------------------------
+    addPage(tr_("Virtual Desktops"), QStringLiteral("preferences-desktop-virtual"));
+    addSection(tr_("Arrangement"));
+    addChoice(&Cfg::workspaceLayoutMode, tr_("Desktops are arranged"),
+              {{tr_("As in the KDE settings"), FollowSystemDesktopGrid},
+               {tr_("In one row"), ForceHorizontalWorkspaces},
+               {tr_("In one column"), ForceVerticalWorkspaces}});
+    connect(addButton(tr_("Open KDE Virtual Desktops Settings…"), QStringLiteral("preferences-desktop-virtual")),
+            &QPushButton::clicked, this, []() {
+                QProcess::startDetached(QStringLiteral("systemsettings"), {QStringLiteral("kcm_kwin_virtualdesktops")});
+            });
+    addSection(tr_("Neighboring desktops"));
+    addCheck(&Cfg::showAdjacentPeeks, tr_("Show the edges of neighboring desktops"));
+    const auto peeks = [](const Cfg &c) { return c.showAdjacentPeeks; };
+    addNumber(&Cfg::adjacentPeekSizePct, tr_("Visible width"), pct, 1).enabled = peeks;
+    {
+        Row &row = addNumber(&Cfg::adjacentPeekOpacityPct, tr_("Opacity"), pct, 5);
+        row.enabled = peeks;
+        row.advanced = true;
+    }
+    addNumber(&Cfg::desktopGap, tr_("Space between desktops"), px, 2).advanced = true;
+    addSection(tr_("Desktop thumbnails"));
+    addCheck(&Cfg::showWorkspaceStrip, tr_("Show thumbnails of all desktops"));
+    const auto strip = [](const Cfg &c) { return c.showWorkspaceStrip; };
+    addChoice(&Cfg::workspaceStripPosition, tr_("Position"),
+              {{tr_("Automatic"), StripPosAuto}, {tr_("Top"), StripPosTop}, {tr_("Bottom"), StripPosBottom},
+               {tr_("Left"), StripPosLeft}, {tr_("Right"), StripPosRight}}).enabled = strip;
+    addChoice(&Cfg::workspaceStripAlignment, tr_("Alignment"),
+              {{tr_("Center"), AlignCenter}, {tr_("Left or top"), AlignStart}, {tr_("Right or bottom"), AlignEnd}}).enabled = strip;
+    addNumber(&Cfg::workspaceStripScalePct, tr_("Size"), pct, 5).enabled = strip;
+    addCheck(&Cfg::showWorkspaceLabels, tr_("Show desktop names")).enabled = strip;
+    addCheck(&Cfg::showWorkspaceStripInApps, tr_("Keep visible in the App Grid")).enabled = strip;
+    addSection(tr_("Mouse wheel"));
+    addCheck(&Cfg::overviewWheelSwitchDesktop, tr_("Switch desktops with the mouse wheel"));
+    addCheck(&Cfg::invertOverviewWheel, tr_("Reverse the wheel direction")).enabled = [](const Cfg &c) {
+        return c.overviewWheelSwitchDesktop;
+    };
+
+    // --- App Grid ----------------------------------------------------------------------------
+    addPage(tr_("App Grid"), QStringLiteral("view-list-icons"));
+    addSection(tr_("Layout"));
+    addNumber(&Cfg::appGridColumns, tr_("Columns"), QString(), 1);
+    addNumber(&Cfg::appGridRows, tr_("Rows"), QString(), 1);
+    addNumber(&Cfg::appGridWidthPct, tr_("Width"), pct, 2);
+    addNumber(&Cfg::appGridHeightPct, tr_("Height"), pct, 2);
+    addChoice(&Cfg::appGridHAlignment, tr_("Horizontal position"), alignH).advanced = true;
+    addChoice(&Cfg::appGridVAlignment, tr_("Vertical position"), alignV).advanced = true;
+    addSection(tr_("Icons"));
+    addNumber(&Cfg::appGridIconScalePct, tr_("Icon size"), pct, 5);
+    addCheck(&Cfg::showAppLabels, tr_("Show application names"));
+    const auto labels = [](const Cfg &c) { return c.showAppLabels; };
+    addNumber(&Cfg::appLabelScalePct, tr_("Text size"), pct, 5).enabled = labels;
+    addNumber(&Cfg::appLabelLines, tr_("Lines per name"), QString(), 1).enabled = labels;
+    addCheck(&Cfg::hideDockedAppsInGrid, tr_("Hide applications pinned to the dock"));
+    addCheck(&Cfg::appGridFreePlacement, tr_("Allow gaps between icons"));
+    addSection(tr_("Pages"));
+    addChoice(&Cfg::appGridOrientation, tr_("Pages are arranged"),
+              {{tr_("Side by side"), Horizontal}, {tr_("Above each other"), Vertical}});
+    addChoice(&Cfg::pageDotsPosition, tr_("Page indicator"),
+              {{tr_("Automatic"), DotsPosAuto}, {tr_("Bottom"), DotsPosBottom}, {tr_("Top"), DotsPosTop},
+               {tr_("Left"), DotsPosLeft}, {tr_("Right"), DotsPosRight}, {tr_("Hidden"), DotsPosHidden}});
+    addCheck(&Cfg::appGridRememberPage, tr_("Open on the last used page"));
+    addChoice(&Cfg::appGridScrollAxis, tr_("Scroll direction"),
+              {{tr_("Automatic"), AutoScrollAxis}, {tr_("Left and right"), HorizontalScrollAxis}, {tr_("Up and down"), VerticalScrollAxis}}).advanced = true;
+    addCheck(&Cfg::invertAppGridWheel, tr_("Reverse the scroll direction")).advanced = true;
+    addNumber(&Cfg::dragPageDelayMs, tr_("Page turn delay while dragging"), ms, 20).advanced = true;
+    addSection(tr_("Behavior"));
+    addCheck(&Cfg::closeOnAppGridClick, tr_("Close after starting an application"));
+    addCheck(&Cfg::showSortPageContextMenu, tr_("Offer \"Sort this page\" in the right-click menu")).advanced = true;
+    connect(addButton(tr_("Sort Everything Alphabetically…"), QStringLiteral("view-sort-ascending")),
+            &QPushButton::clicked, this, &OverviewSettingsWidget::resetAppGridLayout);
+
+    // --- Folders -----------------------------------------------------------------------------
+    addPage(tr_("Folders"), QStringLiteral("folder"));
+    addSection(tr_("App Grid folders"));
+    addChoice(&Cfg::folderMode, tr_("Create folders by"),
+              {{tr_("Dragging or right-clicking"), FoldersDragAndMenu},
+               {tr_("Right-clicking only"), FoldersMenuOnly},
+               {tr_("Not at all (folders off)"), FoldersDisabled}});
+    const auto folders = [](const Cfg &c) { return c.folderMode != FoldersDisabled; };
+    addNumber(&Cfg::folderColumns, tr_("Columns"), QString(), 1).enabled = folders;
+    addNumber(&Cfg::folderRows, tr_("Rows"), QString(), 1).enabled = folders;
+    addNumber(&Cfg::folderIconScalePct, tr_("Icon size"), pct, 5).enabled = folders;
+    addChoice(&Cfg::folderPopupPosition, tr_("Folders open"),
+              {{tr_("In the center"), FolderPosCenter}, {tr_("Next to their icon"), FolderPosNearIcon}}).enabled = folders;
+    addChoice(&Cfg::folderViewMode, tr_("Large folders use"),
+              {{tr_("Pages"), FolderPaginated}, {tr_("Scrolling"), FolderScrollable}}).enabled = folders;
+    {
+        Row &row = addNumber(&Cfg::folderDimPct, tr_("Dim the grid behind an open folder"), pct, 5);
+        row.enabled = folders;
+        row.advanced = true;
+    }
+
+    // --- Search ------------------------------------------------------------------------------
+    addPage(tr_("Search"), QStringLiteral("edit-find"));
+    addSection(tr_("Search field"));
+    const auto search = [](const Cfg &c) { return c.searchBarPosition != SearchPosDisabled; };
+    addChoice(&Cfg::searchBarPosition, tr_("Position"),
+              {{tr_("Top"), SearchPosTop}, {tr_("Bottom, above the dock"), SearchPosBottom},
+               {tr_("Hidden until you type"), SearchPosHiddenUntilTyping}, {tr_("Search is off"), SearchPosDisabled}});
+    addChoice(&Cfg::searchBarAlignment, tr_("Alignment"), alignH).enabled = search;
+    addNumber(&Cfg::searchBarWidthPct, tr_("Width"), pct, 1).enabled = search;
+    addCheck(&Cfg::typeToSearch, tr_("Start searching as soon as you type")).enabled = [](const Cfg &c) {
+        return c.searchBarPosition == SearchPosTop || c.searchBarPosition == SearchPosBottom;
+    };
+    addSection(tr_("Results"));
+    addCheck(&Cfg::searchShowDescriptions, tr_("Show application descriptions")).enabled = search;
+    addCheck(&Cfg::searchHiddenApps, tr_("Find applications hidden in the menu editor")).enabled = search;
+    {
+        Row &row = addNumber(&Cfg::searchMaxResults, tr_("Maximum number of results"), QString(), 1, tr_("Unlimited"));
+        row.enabled = search;
+        row.advanced = true;
+    }
+
+    // --- Panels ------------------------------------------------------------------------------
+    addPage(tr_("Panels and Dock"), QStringLiteral("preferences-desktop-plasma-theme"));
+    addSection(tr_("Visibility"));
+    addChoice(&Cfg::systemPanelsMode, tr_("Show in Overview and App Grid"),
+              {{tr_("All panels"), TopAndDock}, {tr_("All except the bottom panel"), TopOnly},
+               {tr_("Only the bottom panel"), DockOnly}, {tr_("No panels"), NoPanels}});
+    addSection(tr_("Clicking"));
+    const QList<Choice> clicks = {{tr_("Opens what you clicked"), PanelClickOpen},
+                                  {tr_("Only closes the overview"), PanelClickLeave},
+                                  {tr_("Does nothing"), PanelClickNothing}};
+    addChoice(&Cfg::dockClickAction, tr_("Clicking the bottom panel or dock"), clicks).enabled = [](const Cfg &c) {
+        return c.systemPanelsMode == TopAndDock || c.systemPanelsMode == DockOnly;
+    };
+    addChoice(&Cfg::panelClickAction, tr_("Clicking other panels"), clicks).enabled = [](const Cfg &c) {
+        return c.systemPanelsMode == TopAndDock || c.systemPanelsMode == TopOnly;
+    };
+    const auto opens = [](const Cfg &c) {
+        return c.systemPanelsMode != NoPanels && (c.dockClickAction == PanelClickOpen || c.panelClickAction == PanelClickOpen);
+    };
+    addCheck(&Cfg::panelForwardOtherButtons, tr_("Also for right and middle clicks")).enabled = opens;
+    addNumber(&Cfg::panelClickCloseMs, tr_("Closing animation after a click"), ms, 20).enabled = opens;
+    addNote(tr_("KWin sends no clicks to panels while the overview is open, so it closes first and the click is repeated. A shorter animation opens the clicked item sooner."));
+
+    // --- Keyboard ----------------------------------------------------------------------------
+    addPage(tr_("Keyboard"), QStringLiteral("input-keyboard"));
+    addSection(tr_("Meta key"));
+    addChoice(&Cfg::metaAction, tr_("Pressing Meta opens"),
+              {{tr_("Overview"), MetaOpensOverview}, {tr_("App Grid"), MetaOpensAppGrid}});
+    addCheck(&Cfg::doubleTapMetaApps, tr_("Pressing it twice opens the other view"));
+    {
+        Row &row = addNumber(&Cfg::doubleTapMs, tr_("Time for the second press"), ms, 10, tr_("System default"));
+        row.enabled = [](const Cfg &c) { return c.doubleTapMetaApps; };
+        row.advanced = true;
+    }
+    addCheck(&Cfg::closeOnMetaNumber, tr_("Close when opening a dock application with Meta+Number"));
+    addSection(tr_("Shortcuts"));
+    connect(addButton(tr_("Open KDE Shortcut Settings…"), QStringLiteral("preferences-desktop-keyboard-shortcut")),
+            &QPushButton::clicked, this, []() {
+                QProcess::startDetached(QStringLiteral("systemsettings"), {QStringLiteral("kcm_keys")});
+            });
+    addNote(tr_("Look for \"Toggle Plasma Plus Overview\" and \"Toggle Plasma Plus App Grid\" under KWin."));
+
+    // --- Screen edges ------------------------------------------------------------------------
+    addPage(tr_("Screen Edges"), QStringLiteral("preferences-desktop-gestures-screenedges"));
+    const QList<Choice> edgeActions = {{tr_("Nothing"), EdgeNothing}, {tr_("Overview"), EdgeOverview}, {tr_("App Grid"), EdgeAppGrid}};
+    addSection(tr_("Push the pointer into a corner"));
+    addChoice(&Cfg::edgeTopLeft, tr_("Top left"), edgeActions);
+    addChoice(&Cfg::edgeTopRight, tr_("Top right"), edgeActions);
+    addChoice(&Cfg::edgeBottomLeft, tr_("Bottom left"), edgeActions);
+    addChoice(&Cfg::edgeBottomRight, tr_("Bottom right"), edgeActions);
+    addSection(tr_("Push the pointer against an edge"));
+    addChoice(&Cfg::edgeTop, tr_("Top edge"), edgeActions);
+    addChoice(&Cfg::edgeBottom, tr_("Bottom edge"), edgeActions);
+    addChoice(&Cfg::edgeLeft, tr_("Left edge"), edgeActions);
+    addChoice(&Cfg::edgeRight, tr_("Right edge"), edgeActions);
+    addNote(tr_("Overview can also be chosen on KDE's own Screen Edges page, where it is listed as \"Plasma Plus\". An action set there for the same corner comes first. The delay is set there too."));
+    connect(addButton(tr_("Open KDE Screen Edges Settings…"), QStringLiteral("preferences-desktop-gestures-screenedges")),
+            &QPushButton::clicked, this, []() {
+                QProcess::startDetached(QStringLiteral("systemsettings"), {QStringLiteral("kcm_kwinscreenedges")});
+            });
+
+    // --- Touchpad ----------------------------------------------------------------------------
+    addPage(tr_("Touchpad"), QStringLiteral("input-touchpad"));
+    const QList<Choice> actions = {
+        {tr_("Nothing"), Disabled},
+        {tr_("One step up (Desktop → Overview → App Grid)"), StageAdvance},
+        {tr_("One step down (App Grid → Overview → Desktop)"), StageRetreat},
+        {tr_("Open Overview"), OverviewOpen},
+        {tr_("Close Overview"), OverviewClose},
+        {tr_("Toggle Overview"), OverviewToggle},
+        {tr_("Open App Grid"), AppsOpen},
+        {tr_("Close App Grid"), AppsClose},
+        {tr_("Toggle App Grid"), AppsToggle},
+        {tr_("Next desktop"), NextDesktop},
+        {tr_("Previous desktop"), PrevDesktop},
+    };
+    addSection(tr_("Three fingers"));
+    addChoice(&Cfg::swipe3Up, tr_("Swipe up"), actions);
+    addChoice(&Cfg::swipe3Down, tr_("Swipe down"), actions);
+    addChoice(&Cfg::swipe3Left, tr_("Swipe left"), actions);
+    addChoice(&Cfg::swipe3Right, tr_("Swipe right"), actions);
+    addSection(tr_("Four fingers"));
+    addChoice(&Cfg::swipe4Up, tr_("Swipe up"), actions);
+    addChoice(&Cfg::swipe4Down, tr_("Swipe down"), actions);
+    addChoice(&Cfg::swipe4Left, tr_("Swipe left"), actions);
+    addChoice(&Cfg::swipe4Right, tr_("Swipe right"), actions);
+    addNote(tr_("KWin already switches desktops when you swipe left or right. Keep those on \"Nothing\" unless you want to replace that."));
+    addSection(tr_("Feel"));
+    addDecimal(&Cfg::swipeGain, tr_("Sensitivity"), 100.0, pct, 5.0, 0);
+    addDecimal(&Cfg::swipeCommitThreshold, tr_("Distance needed to finish a swipe"), 100.0, pct, 1.0, 0).advanced = true;
+    addDecimal(&Cfg::swipeVelocityThreshold, tr_("Speed that counts as a flick"), 1.0, QString(), 0.05, 2).advanced = true;
+    addDecimal(&Cfg::swipeDeadzone, tr_("Ignored movement at the start"), 100.0, pct, 1.0, 0).advanced = true;
+    addNumber(&Cfg::swipeCooldownMs, tr_("Pause between two swipes"), ms, 10).advanced = true;
+
+    // --- Appearance --------------------------------------------------------------------------
+    addPage(tr_("Appearance"), QStringLiteral("preferences-desktop-color"));
+    addSection(tr_("Animations"));
+    addChoice(&Cfg::animationMode, tr_("Speed"),
+              {{tr_("As in the KDE settings"), AnimationFollowSystem}, {tr_("Custom"), AnimationCustom}});
+    addNumber(&Cfg::animationMs, tr_("Duration"), ms, 10).enabled = [](const Cfg &c) { return c.animationMode == AnimationCustom; };
+    addSection(tr_("Background"));
+    addChoice(&Cfg::blurMode, tr_("Wallpaper blur"),
+              {{tr_("As in the KWin blur effect"), BlurFollowKWin}, {tr_("Custom"), BlurCustom}, {tr_("Off"), BlurOff}});
+    addNumber(&Cfg::blurStrengthPct, tr_("Blur strength"), pct, 5).enabled = [](const Cfg &c) { return c.blurMode == BlurCustom; };
+    addNumber(&Cfg::backgroundTintPct, tr_("Background tint"), pct, 10);
+    addSection(tr_("Surfaces"));
+    addNumber(&Cfg::surfaceOpacityPct, tr_("Opacity"), pct, 5);
+    addNumber(&Cfg::cornerRadiusPct, tr_("Corner rounding"), pct, 10);
+    addNote(tr_("Colors and fonts follow your Plasma color scheme."));
+
+    // Every option must be reachable here
+    QStringList keys;
+    for (const Row &row : std::as_const(m_rows)) {
+        keys.append(row.key);
+    }
+    setProperty("optionKeys", keys);
+
+    connect(m_nav, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row >= 0) {
+            m_stack->setCurrentIndex(row);
+        }
+    });
+    connect(m_search, &QLineEdit::textChanged, this, &OverviewSettingsWidget::updateVisibility);
+    KConfigGroup uiState(KSharedConfig::openStateConfig(), QStringLiteral("PlasmaPlusSettings"));
+    m_advanced->setChecked(uiState.readEntry("ShowAdvanced", false));
+    connect(m_advanced, &QCheckBox::toggled, this, [this](bool on) {
+        KConfigGroup state(KSharedConfig::openStateConfig(), QStringLiteral("PlasmaPlusSettings"));
+        state.writeEntry("ShowAdvanced", on);
+        updateVisibility();
+    });
+
+    setConfig(Cfg{});
+    refreshIntegrationStatus();
+    updateVisibility();
+    m_nav->setCurrentRow(m_setupComplete ? 1 : 0);
+    setMinimumSize(700, 460);
+}
+
+void OverviewSettingsWidget::buildSetupPage()
+{
+    auto *host = new QWidget(m_stack);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(12, 12, 12, 0);
+
+    m_statusTitle = new QLabel(host);
+    m_statusTitle->setObjectName(QStringLiteral("integrationStatusLabel"));
+    QFont font = m_statusTitle->font();
+    font.setPointSizeF(font.pointSizeF() * 1.35);
+    m_statusTitle->setFont(font);
+    layout->addWidget(m_statusTitle);
+    layout->addSpacing(8);
+
+    const auto addCheckLine = [&](const QString &good, const QString &bad) {
+        auto *line = new QHBoxLayout();
+        auto *icon = new QLabel(host);
+        icon->setFixedSize(20, 20);
+        line->addWidget(icon);
+        auto *text = new QLabel(host);
+        line->addWidget(text);
+        line->addStretch(1);
+        layout->addLayout(line);
+        return CheckLine{icon, text, good, bad};
+    };
+    m_checkEffect = addCheckLine(QStringLiteral("Turned on in KWin"), QStringLiteral("Not turned on in KWin"));
+    m_checkMeta = addCheckLine(QStringLiteral("Opens with the Meta key"), QStringLiteral("The Meta key does something else"));
+    m_checkConflicts = addCheckLine(QStringLiteral("No conflicts with KWin's own effects"), QStringLiteral("KWin's own Overview, Present Windows or Zoom effect is still on and can get in the way"));
+    layout->addSpacing(12);
+
+    auto *buttons = new QHBoxLayout();
+    m_applyQuickSetupBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("dialog-ok-apply")), QStringLiteral("Set Up Automatically"), host);
     m_applyQuickSetupBtn->setObjectName(QStringLiteral("applyQuickSetupButton"));
-    m_restoreStockBtn = new QPushButton(
-        QStringLiteral("Restore Backed-Up KDE Defaults"),
-        integrationGroup);
+    m_restoreStockBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")), QStringLiteral("Turn Off and Undo Setup"), host);
     m_restoreStockBtn->setObjectName(QStringLiteral("restoreStockDefaultsButton"));
-    btnRow->addWidget(m_applyQuickSetupBtn);
-    btnRow->addWidget(m_restoreStockBtn);
-    btnRow->addStretch(1);
-    integrationLayout->addLayout(btnRow);
-
-    rootLayout->addWidget(integrationGroup);
-
-    auto *tabs = new QTabWidget(this);
-    rootLayout->addWidget(tabs);
-
-    auto makeScrollTab = [tabs](const QString &title, QWidget **outContent) -> QVBoxLayout * {
-        auto *scroll = new QScrollArea(tabs);
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        auto *content = new QWidget(scroll);
-        auto *layout = new QVBoxLayout(content);
-        scroll->setWidget(content);
-        tabs->addTab(scroll, title);
-        *outContent = content;
-        return layout;
-    };
-
-    // Tab 1: Touchpad Gestures
-    QWidget *gesturesContent = nullptr;
-    auto *gesturesLayout = makeScrollTab(QStringLiteral("Touchpad Gestures"), &gesturesContent);
-
-    auto *swipeGroup = new QGroupBox(QStringLiteral("Swipe actions"), gesturesContent);
-    auto *slotsForm = new QFormLayout(swipeGroup);
-
-    m_swipe3Up = createActionCombo(swipeGroup);
-    m_swipe3Down = createActionCombo(swipeGroup);
-    m_swipe3Left = createActionCombo(swipeGroup);
-    m_swipe3Right = createActionCombo(swipeGroup);
-    m_swipe4Up = createActionCombo(swipeGroup);
-    m_swipe4Down = createActionCombo(swipeGroup);
-    m_swipe4Left = createActionCombo(swipeGroup);
-    m_swipe4Right = createActionCombo(swipeGroup);
-
-    slotsForm->addRow(QStringLiteral("3-finger swipe up:"), m_swipe3Up);
-    slotsForm->addRow(QStringLiteral("3-finger swipe down:"), m_swipe3Down);
-    slotsForm->addRow(QStringLiteral("3-finger swipe left:"), m_swipe3Left);
-    slotsForm->addRow(QStringLiteral("3-finger swipe right:"), m_swipe3Right);
-    slotsForm->addRow(QStringLiteral("4-finger swipe up:"), m_swipe4Up);
-    slotsForm->addRow(QStringLiteral("4-finger swipe down:"), m_swipe4Down);
-    slotsForm->addRow(QStringLiteral("4-finger swipe left:"), m_swipe4Left);
-    slotsForm->addRow(QStringLiteral("4-finger swipe right:"), m_swipe4Right);
-    gesturesLayout->addWidget(swipeGroup);
-
-    auto *feelGroup = new QGroupBox(QStringLiteral("Gesture feel"), gesturesContent);
-    auto *feelForm = new QFormLayout(feelGroup);
-
-    m_swipeGain = new QDoubleSpinBox(feelGroup);
-    m_swipeGain->setRange(0.85, 2.50);
-    m_swipeGain->setSingleStep(0.05);
-    m_swipeGain->setDecimals(2);
-
-    m_swipeDeadzonePct = new QSpinBox(feelGroup);
-    m_swipeDeadzonePct->setRange(0, 8);
-    m_swipeDeadzonePct->setSingleStep(1);
-    m_swipeDeadzonePct->setSuffix(QStringLiteral("%"));
-
-    m_swipeCommitPct = new QSpinBox(feelGroup);
-    m_swipeCommitPct->setRange(10, 45);
-    m_swipeCommitPct->setSingleStep(1);
-    m_swipeCommitPct->setSuffix(QStringLiteral("%"));
-
-    m_swipeVelocity = new QDoubleSpinBox(feelGroup);
-    m_swipeVelocity->setRange(0.25, 2.50);
-    m_swipeVelocity->setSingleStep(0.05);
-    m_swipeVelocity->setDecimals(2);
-
-    m_swipeCooldownMs = new QSpinBox(feelGroup);
-    m_swipeCooldownMs->setRange(0, 500);
-    m_swipeCooldownMs->setSingleStep(10);
-    m_swipeCooldownMs->setSuffix(QStringLiteral(" ms"));
-
-    feelForm->addRow(QStringLiteral("Sensitivity:"), m_swipeGain);
-    feelForm->addRow(QStringLiteral("Dead zone:"), m_swipeDeadzonePct);
-    feelForm->addRow(QStringLiteral("Commit distance:"), m_swipeCommitPct);
-    feelForm->addRow(QStringLiteral("Flick velocity:"), m_swipeVelocity);
-    feelForm->addRow(QStringLiteral("Cooldown:"), m_swipeCooldownMs);
-    gesturesLayout->addWidget(feelGroup);
-
-    auto *fourFingerNote = new QLabel(
-        QStringLiteral("KWin natively switches virtual desktops on 3/4-finger horizontal swipes (both on Desktop and in Overview). Keep Left/Right set to Disabled unless you want to override them."),
-        gesturesContent);
-    fourFingerNote->setWordWrap(true);
-    gesturesLayout->addWidget(fourFingerNote);
-    gesturesLayout->addStretch(1);
-
-    // Tab 2: Workspaces & Strip
-    QWidget *workspacesContent = nullptr;
-    auto *workspacesLayout = makeScrollTab(QStringLiteral("Workspaces & Strip"), &workspacesContent);
-
-    auto *desktopLayoutGroup = new QGroupBox(QStringLiteral("Virtual Desktop Layout"), workspacesContent);
-    auto *desktopLayoutForm = new QFormLayout(desktopLayoutGroup);
-
-    m_workspaceLayoutMode = new QComboBox(desktopLayoutGroup);
-    m_workspaceLayoutMode->addItem(
-        QStringLiteral("Follow KDE Virtual Desktops grid (Rows × Columns)"),
-        OverviewConfig::FollowSystemDesktopGrid);
-    m_workspaceLayoutMode->addItem(
-        QStringLiteral("Force horizontal row"),
-        OverviewConfig::ForceHorizontalWorkspaces);
-    m_workspaceLayoutMode->addItem(
-        QStringLiteral("Force vertical column"),
-        OverviewConfig::ForceVerticalWorkspaces);
-
-    auto *kdeGridNote = new QLabel(
-        QStringLiteral("When \"Follow KDE Virtual Desktops grid\" is selected, KDE's System Settings → Virtual Desktops \"Rows\" setting controls both KWin's native desktop switching direction and the 1D/2D workspace grid in Overview."),
-        desktopLayoutGroup);
-    kdeGridNote->setWordWrap(true);
-
-    m_openVirtualDesktopsBtn = new QPushButton(QStringLiteral("Open KDE Virtual Desktops Settings…"), desktopLayoutGroup);
-
-    m_verticalHint = new QLabel(
-        QStringLiteral("Tip: in vertical layout you may want to bind desktop switching to Up/Down gestures."),
-        desktopLayoutGroup);
-    m_verticalHint->setWordWrap(true);
-
-    m_showPeeks = new QCheckBox(QStringLiteral("Show adjacent workspace previews"), desktopLayoutGroup);
-
-    m_adjacentPeekSizePct = new QSpinBox(desktopLayoutGroup);
-    m_adjacentPeekSizePct->setRange(3, 18);
-    m_adjacentPeekSizePct->setSingleStep(1);
-    m_adjacentPeekSizePct->setSuffix(QStringLiteral("%"));
-
-    m_overviewWheelDesktop = new QCheckBox(QStringLiteral("Switch virtual desktops with mouse wheel in Overview"), desktopLayoutGroup);
-    m_invertOverviewWheel = new QCheckBox(QStringLiteral("Invert Overview mouse wheel direction"), desktopLayoutGroup);
-
-    desktopLayoutForm->addRow(QStringLiteral("Layout mode:"), m_workspaceLayoutMode);
-    desktopLayoutForm->addRow(QString(), kdeGridNote);
-    desktopLayoutForm->addRow(QString(), m_openVirtualDesktopsBtn);
-    desktopLayoutForm->addRow(QString(), m_verticalHint);
-    desktopLayoutForm->addRow(QString(), m_showPeeks);
-    desktopLayoutForm->addRow(QStringLiteral("Adjacent preview size:"), m_adjacentPeekSizePct);
-    desktopLayoutForm->addRow(QString(), m_overviewWheelDesktop);
-    desktopLayoutForm->addRow(QString(), m_invertOverviewWheel);
-    workspacesLayout->addWidget(desktopLayoutGroup);
-
-    auto *stripGroup = new QGroupBox(QStringLiteral("Workspace Thumbnails Strip"), workspacesContent);
-    auto *stripForm = new QFormLayout(stripGroup);
-
-    m_showStrip = new QCheckBox(QStringLiteral("Show workspace thumbnails strip"), stripGroup);
-
-    m_stripPosition = new QComboBox(stripGroup);
-    m_stripPosition->addItem(QStringLiteral("Automatic (Top or Right)"), OverviewConfig::StripPosAuto);
-    m_stripPosition->addItem(QStringLiteral("Top"), OverviewConfig::StripPosTop);
-    m_stripPosition->addItem(QStringLiteral("Bottom"), OverviewConfig::StripPosBottom);
-    m_stripPosition->addItem(QStringLiteral("Left"), OverviewConfig::StripPosLeft);
-    m_stripPosition->addItem(QStringLiteral("Right"), OverviewConfig::StripPosRight);
-
-    m_stripAlignment = new QComboBox(stripGroup);
-    m_stripAlignment->addItem(QStringLiteral("Center"), OverviewConfig::AlignCenter);
-    m_stripAlignment->addItem(QStringLiteral("Start (Left / Top)"), OverviewConfig::AlignStart);
-    m_stripAlignment->addItem(QStringLiteral("End (Right / Bottom)"), OverviewConfig::AlignEnd);
-
-    m_stripScalePct = new QSpinBox(stripGroup);
-    m_stripScalePct->setRange(60, 150);
-    m_stripScalePct->setSingleStep(5);
-    m_stripScalePct->setSuffix(QStringLiteral("%"));
-
-    m_showWorkspaceLabels = new QCheckBox(QStringLiteral("Show workspace name labels"), stripGroup);
-    m_showStripInApps = new QCheckBox(QStringLiteral("Keep workspace strip visible in App Grid"), stripGroup);
-
-    stripForm->addRow(QString(), m_showStrip);
-    stripForm->addRow(QStringLiteral("Strip position:"), m_stripPosition);
-    stripForm->addRow(QStringLiteral("Strip alignment:"), m_stripAlignment);
-    stripForm->addRow(QStringLiteral("Thumbnail scale:"), m_stripScalePct);
-    stripForm->addRow(QString(), m_showWorkspaceLabels);
-    stripForm->addRow(QString(), m_showStripInApps);
-    workspacesLayout->addWidget(stripGroup);
-    workspacesLayout->addStretch(1);
-
-    // Tab 3: Layout & Behavior
-    QWidget *layoutContent = nullptr;
-    auto *layoutTabLayout = makeScrollTab(QStringLiteral("Layout & Behavior"), &layoutContent);
-
-    auto *searchGroup = new QGroupBox(QStringLiteral("Search Bar"), layoutContent);
-    auto *searchForm = new QFormLayout(searchGroup);
-
-    m_searchBarPosition = new QComboBox(searchGroup);
-    m_searchBarPosition->addItem(QStringLiteral("Top"), OverviewConfig::SearchPosTop);
-    m_searchBarPosition->addItem(QStringLiteral("Bottom (above dock)"), OverviewConfig::SearchPosBottom);
-    m_searchBarPosition->addItem(QStringLiteral("Hidden until typing"), OverviewConfig::SearchPosHiddenUntilTyping);
-    m_searchBarPosition->addItem(QStringLiteral("Disabled"), OverviewConfig::SearchPosDisabled);
-
-    m_searchBarAlignment = createAlignmentCombo(searchGroup, false);
-
-    m_searchBarWidthPct = new QSpinBox(searchGroup);
-    m_searchBarWidthPct->setRange(25, 80);
-    m_searchBarWidthPct->setSingleStep(1);
-    m_searchBarWidthPct->setSuffix(QStringLiteral("%"));
-
-    searchForm->addRow(QStringLiteral("Position:"), m_searchBarPosition);
-    searchForm->addRow(QStringLiteral("Alignment:"), m_searchBarAlignment);
-    searchForm->addRow(QStringLiteral("Width:"), m_searchBarWidthPct);
-    layoutTabLayout->addWidget(searchGroup);
-
-    auto *stageGroup = new QGroupBox(QStringLiteral("Window Thumbnails & Stage"), layoutContent);
-    auto *stageForm = new QFormLayout(stageGroup);
-
-    m_showWindowTitles = new QCheckBox(QStringLiteral("Show window titles"), stageGroup);
-    m_showWindowCloseButtons = new QCheckBox(QStringLiteral("Show window close buttons"), stageGroup);
-    m_showStageFrame = new QCheckBox(QStringLiteral("Show frosted stage frame behind windows"), stageGroup);
-
-    m_windowHeapPadding = new QSpinBox(stageGroup);
-    m_windowHeapPadding->setRange(4, 36);
-    m_windowHeapPadding->setSingleStep(2);
-    m_windowHeapPadding->setSuffix(QStringLiteral(" px"));
-
-    m_backdropClickAction = new QComboBox(stageGroup);
-    m_backdropClickAction->addItem(QStringLiteral("Exit to Desktop"), OverviewConfig::BackdropExitToDesktop);
-    m_backdropClickAction->addItem(QStringLiteral("Step back (App Grid → Overview → Desktop)"), OverviewConfig::BackdropStepBack);
-    m_backdropClickAction->addItem(QStringLiteral("Do nothing"), OverviewConfig::BackdropDisabled);
-
-    stageForm->addRow(QString(), m_showWindowTitles);
-    stageForm->addRow(QString(), m_showWindowCloseButtons);
-    stageForm->addRow(QString(), m_showStageFrame);
-    stageForm->addRow(QStringLiteral("Window spacing:"), m_windowHeapPadding);
-    stageForm->addRow(QStringLiteral("Clicking empty background:"), m_backdropClickAction);
-    layoutTabLayout->addWidget(stageGroup);
-
-    auto *panelsGroup = new QGroupBox(QStringLiteral("System Panels & Launch Behavior"), layoutContent);
-    auto *panelsForm = new QFormLayout(panelsGroup);
-
-    m_panelsMode = new QComboBox(panelsGroup);
-    m_panelsMode->addItem(QStringLiteral("Top bar and dock"), OverviewConfig::TopAndDock);
-    m_panelsMode->addItem(QStringLiteral("Top bar only"), OverviewConfig::TopOnly);
-    m_panelsMode->addItem(QStringLiteral("Dock only"), OverviewConfig::DockOnly);
-    m_panelsMode->addItem(QStringLiteral("None"), OverviewConfig::NoPanels);
-
-    m_closeOnDockClick = new QCheckBox(QStringLiteral("Exit Overview / App Grid when clicking the dock"), panelsGroup);
-    m_closeOnAppGridClick = new QCheckBox(QStringLiteral("Exit Overview / App Grid when clicking an app in App Grid"), panelsGroup);
-    m_closeOnMetaNumber = new QCheckBox(QStringLiteral("Exit Overview / App Grid when activating dock apps with Meta+Number"), panelsGroup);
-    m_doubleTapMetaApps = new QCheckBox(QStringLiteral("Double-tap Meta opens the App Grid"), panelsGroup);
-
-    panelsForm->addRow(QStringLiteral("Panels shown in Overview:"), m_panelsMode);
-    panelsForm->addRow(QString(), m_closeOnDockClick);
-    panelsForm->addRow(QString(), m_closeOnAppGridClick);
-    panelsForm->addRow(QString(), m_closeOnMetaNumber);
-    panelsForm->addRow(QString(), m_doubleTapMetaApps);
-    layoutTabLayout->addWidget(panelsGroup);
-    layoutTabLayout->addStretch(1);
-
-    // Tab 4: App Grid & Folders
-    QWidget *appsContent = nullptr;
-    auto *appsLayout = makeScrollTab(QStringLiteral("App Grid & Folders"), &appsContent);
-
-    auto *gridGroup = new QGroupBox(QStringLiteral("App Grid Position & Geometry"), appsContent);
-    auto *gridForm = new QFormLayout(gridGroup);
-
-    m_appGridOrientation = new QComboBox(gridGroup);
-    m_appGridOrientation->addItem(QStringLiteral("Horizontal"), OverviewConfig::Horizontal);
-    m_appGridOrientation->addItem(QStringLiteral("Vertical"), OverviewConfig::Vertical);
-
-    m_appGridScrollAxis = new QComboBox(gridGroup);
-    m_appGridScrollAxis->addItem(QStringLiteral("Automatic"), OverviewConfig::AutoScrollAxis);
-    m_appGridScrollAxis->addItem(QStringLiteral("Left / Right swipe"), OverviewConfig::HorizontalScrollAxis);
-    m_appGridScrollAxis->addItem(QStringLiteral("Up / Down swipe"), OverviewConfig::VerticalScrollAxis);
-
-    m_appGridHAlignment = createAlignmentCombo(gridGroup, false);
-    m_appGridVAlignment = createAlignmentCombo(gridGroup, true);
-
-    m_appGridWidthPct = new QSpinBox(gridGroup);
-    m_appGridWidthPct->setRange(50, 100);
-    m_appGridWidthPct->setSingleStep(2);
-    m_appGridWidthPct->setSuffix(QStringLiteral("%"));
-
-    m_appGridHeightPct = new QSpinBox(gridGroup);
-    m_appGridHeightPct->setRange(50, 100);
-    m_appGridHeightPct->setSingleStep(2);
-    m_appGridHeightPct->setSuffix(QStringLiteral("%"));
-
-    m_gridCols = new QSpinBox(gridGroup);
-    m_gridCols->setRange(4, 10);
-
-    m_gridRows = new QSpinBox(gridGroup);
-    m_gridRows->setRange(3, 8);
-
-    m_appGridIconScalePct = new QSpinBox(gridGroup);
-    m_appGridIconScalePct->setRange(65, 140);
-    m_appGridIconScalePct->setSingleStep(5);
-    m_appGridIconScalePct->setSuffix(QStringLiteral("%"));
-
-    m_showAppLabels = new QCheckBox(QStringLiteral("Show application name labels"), gridGroup);
-
-    m_pageDotsPosition = new QComboBox(gridGroup);
-    m_pageDotsPosition->addItem(QStringLiteral("Automatic"), OverviewConfig::DotsPosAuto);
-    m_pageDotsPosition->addItem(QStringLiteral("Bottom"), OverviewConfig::DotsPosBottom);
-    m_pageDotsPosition->addItem(QStringLiteral("Top"), OverviewConfig::DotsPosTop);
-    m_pageDotsPosition->addItem(QStringLiteral("Left"), OverviewConfig::DotsPosLeft);
-    m_pageDotsPosition->addItem(QStringLiteral("Right"), OverviewConfig::DotsPosRight);
-    m_pageDotsPosition->addItem(QStringLiteral("Hidden"), OverviewConfig::DotsPosHidden);
-
-    m_hideDockedApps = new QCheckBox(QStringLiteral("Hide applications pinned to the Dock in App Grid"), gridGroup);
-    m_appGridFreePlacement = new QCheckBox(QStringLiteral("Allow free icon placement (empty slots on pages)"), gridGroup);
-    m_showSortPageContextMenu = new QCheckBox(QStringLiteral("Show \"Sort this page\" in right-click menu"), gridGroup);
-
-    gridForm->addRow(QStringLiteral("Page orientation:"), m_appGridOrientation);
-    gridForm->addRow(QStringLiteral("Scroll direction:"), m_appGridScrollAxis);
-    gridForm->addRow(QStringLiteral("Horizontal alignment:"), m_appGridHAlignment);
-    gridForm->addRow(QStringLiteral("Vertical alignment:"), m_appGridVAlignment);
-    gridForm->addRow(QStringLiteral("Grid area width:"), m_appGridWidthPct);
-    gridForm->addRow(QStringLiteral("Grid area height:"), m_appGridHeightPct);
-    gridForm->addRow(QStringLiteral("Columns:"), m_gridCols);
-    gridForm->addRow(QStringLiteral("Rows:"), m_gridRows);
-    gridForm->addRow(QStringLiteral("Icon size scale:"), m_appGridIconScalePct);
-    gridForm->addRow(QString(), m_showAppLabels);
-    gridForm->addRow(QStringLiteral("Page indicator dots:"), m_pageDotsPosition);
-    gridForm->addRow(QString(), m_hideDockedApps);
-    gridForm->addRow(QString(), m_appGridFreePlacement);
-    gridForm->addRow(QString(), m_showSortPageContextMenu);
-    appsLayout->addWidget(gridGroup);
-
-    auto *foldersGroup = new QGroupBox(QStringLiteral("Folders & Reset"), appsContent);
-    auto *foldersForm = new QFormLayout(foldersGroup);
-
-    m_folderMode = new QComboBox(foldersGroup);
-    m_folderMode->addItem(QStringLiteral("Drag onto icon & right-click menu"), OverviewConfig::FoldersDragAndMenu);
-    m_folderMode->addItem(QStringLiteral("Right-click menu only"), OverviewConfig::FoldersMenuOnly);
-    m_folderMode->addItem(QStringLiteral("Disabled"), OverviewConfig::FoldersDisabled);
-
-    m_folderPopupPosition = new QComboBox(foldersGroup);
-    m_folderPopupPosition->addItem(QStringLiteral("Center of screen"), OverviewConfig::FolderPosCenter);
-    m_folderPopupPosition->addItem(QStringLiteral("Near clicked folder"), OverviewConfig::FolderPosNearIcon);
-
-    m_folderCols = new QSpinBox(foldersGroup);
-    m_folderCols->setRange(2, 6);
-
-    m_folderRows = new QSpinBox(foldersGroup);
-    m_folderRows->setRange(2, 6);
-
-    m_folderViewMode = new QComboBox(foldersGroup);
-    m_folderViewMode->addItem(QStringLiteral("Paginated (pages)"), OverviewConfig::FolderPaginated);
-    m_folderViewMode->addItem(QStringLiteral("Single page (scrollable)"), OverviewConfig::FolderScrollable);
-
-    m_resetLayoutBtn = new QPushButton(QStringLiteral("Reset App Grid Layout to Alphabetical"), foldersGroup);
-
-    foldersForm->addRow(QStringLiteral("Folder creation:"), m_folderMode);
-    foldersForm->addRow(QStringLiteral("Folder popup position:"), m_folderPopupPosition);
-    foldersForm->addRow(QStringLiteral("Folder columns:"), m_folderCols);
-    foldersForm->addRow(QStringLiteral("Folder rows:"), m_folderRows);
-    foldersForm->addRow(QStringLiteral("Folder view mode:"), m_folderViewMode);
-    foldersForm->addRow(QString(), m_resetLayoutBtn);
-    appsLayout->addWidget(foldersGroup);
-    appsLayout->addStretch(1);
-
-    const QComboBox *combos[] = {
-        m_swipe3Up, m_swipe3Down, m_swipe3Left, m_swipe3Right,
-        m_swipe4Up, m_swipe4Down, m_swipe4Left, m_swipe4Right,
-        m_workspaceLayoutMode, m_stripPosition, m_stripAlignment,
-        m_searchBarPosition, m_searchBarAlignment,
-        m_backdropClickAction, m_panelsMode,
-        m_appGridOrientation, m_appGridScrollAxis,
-        m_appGridHAlignment, m_appGridVAlignment,
-        m_pageDotsPosition, m_folderMode, m_folderPopupPosition, m_folderViewMode,
-    };
-    for (const QComboBox *combo : combos) {
-        connect(combo, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::emitChangedIfReady);
-    }
-
-    const QDoubleSpinBox *doubleSpins[] = {
-        m_swipeGain, m_swipeVelocity,
-    };
-    for (const QDoubleSpinBox *spin : doubleSpins) {
-        connect(spin, &QDoubleSpinBox::valueChanged, this, &OverviewSettingsWidget::emitChangedIfReady);
-    }
-
-    const QSpinBox *spins[] = {
-        m_swipeDeadzonePct, m_swipeCommitPct, m_swipeCooldownMs,
-        m_adjacentPeekSizePct, m_stripScalePct,
-        m_searchBarWidthPct, m_windowHeapPadding,
-        m_appGridWidthPct, m_appGridHeightPct, m_gridCols, m_gridRows, m_appGridIconScalePct,
-        m_folderCols, m_folderRows,
-    };
-    for (const QSpinBox *spin : spins) {
-        connect(spin, &QSpinBox::valueChanged, this, &OverviewSettingsWidget::emitChangedIfReady);
-    }
-
-    const QCheckBox *checks[] = {
-        m_showPeeks, m_overviewWheelDesktop, m_invertOverviewWheel,
-        m_showStrip, m_showWorkspaceLabels, m_showStripInApps,
-        m_showWindowTitles, m_showWindowCloseButtons, m_showStageFrame,
-        m_closeOnDockClick, m_closeOnAppGridClick, m_closeOnMetaNumber, m_doubleTapMetaApps,
-        m_showAppLabels, m_hideDockedApps, m_appGridFreePlacement, m_showSortPageContextMenu,
-    };
-    for (const QCheckBox *check : checks) {
-        connect(check, &QCheckBox::toggled, this, &OverviewSettingsWidget::emitChangedIfReady);
-    }
-
-    connect(m_workspaceLayoutMode, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::updateLayoutModeHints);
-    connect(m_showStrip, &QCheckBox::toggled, this, &OverviewSettingsWidget::updateStripControlsEnabled);
-    connect(m_showPeeks, &QCheckBox::toggled, this, &OverviewSettingsWidget::updatePeekControlsEnabled);
-    connect(m_overviewWheelDesktop, &QCheckBox::toggled, this, &OverviewSettingsWidget::updateWheelControlsEnabled);
-    connect(m_searchBarPosition, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::updateSearchControlsEnabled);
-    connect(m_panelsMode, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::updateCloseOnDockClickEnabled);
-    connect(m_folderMode, &QComboBox::currentIndexChanged, this, &OverviewSettingsWidget::updateFolderControlsEnabled);
-
+    buttons->addWidget(m_applyQuickSetupBtn);
+    buttons->addWidget(m_restoreStockBtn);
+    buttons->addStretch(1);
+    layout->addLayout(buttons);
+
+    auto *note = new QLabel(QStringLiteral("Both buttons work immediately. Undoing puts back only the effects and shortcuts that the setup changed; your other KDE settings stay as they are."), host);
+    note->setWordWrap(true);
+    note->setForegroundRole(QPalette::PlaceholderText);
+    layout->addSpacing(4);
+    layout->addWidget(note);
+
+    m_pageLayout->insertWidget(0, host);
     connect(m_applyQuickSetupBtn, &QPushButton::clicked, this, &OverviewSettingsWidget::applyQuickSetup);
     connect(m_restoreStockBtn, &QPushButton::clicked, this, &OverviewSettingsWidget::restoreStockDefaults);
+}
 
-    connect(m_openVirtualDesktopsBtn, &QPushButton::clicked, this, []() {
-        QProcess::startDetached(QStringLiteral("systemsettings"), {QStringLiteral("kcm_kwin_virtualdesktops")});
-    });
+void OverviewSettingsWidget::resetAppGridLayout()
+{
+    if (QMessageBox::question(this, QStringLiteral("Sort Everything Alphabetically"),
+                              QStringLiteral("This removes all App Grid folders and your own arrangement, right away. It cannot be undone."),
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) {
+        return;
+    }
+    QFile::remove(QDir::homePath() + QLatin1String(PlasmaPlusBrand::kLayoutRelPath));
+    callKWinEffectsMethod(QStringLiteral("reconfigureEffect"), QString::fromLatin1(PlasmaPlusBrand::kEffectId));
+    emitPlasmaPlusReloadSignal();
+}
 
-    connect(m_resetLayoutBtn, &QPushButton::clicked, this, []() {
-        QFile::remove(QDir::homePath() + QLatin1String(PlasmaPlusBrand::kLayoutRelPath));
-        callKWinEffectsMethod(QStringLiteral("reconfigureEffect"), QString::fromLatin1(PlasmaPlusBrand::kEffectId));
-        emitPlasmaPlusReloadSignal();
-    });
+void OverviewSettingsWidget::updateVisibility()
+{
+    const QStringList words = m_search->text().toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const bool searching = !words.isEmpty();
+    QList<bool> pageHasRows(m_pages.size(), false);
+    QList<bool> sectionHasRows(m_sections.size(), false);
 
-    setConfig(OverviewConfig::OverviewConfig{});
-    refreshIntegrationStatus();
+    for (const Row &row : std::as_const(m_rows)) {
+        const bool matches = std::all_of(words.cbegin(), words.cend(), [&row](const QString &word) {
+            return row.searchText.contains(word);
+        });
+        // A search also finds advanced options; changed ones are always shown
+        const bool visible = searching ? matches : (!row.advanced || m_advanced->isChecked() || row.changed);
+        row.form->setRowVisible(row.line, visible);
+        pageHasRows[row.page] = pageHasRows.at(row.page) || visible;
+        sectionHasRows[row.section] = sectionHasRows.at(row.section) || visible;
+    }
+    for (int i = 0; i < m_sections.size(); ++i) {
+        const Section &section = m_sections.at(i);
+        bool visible = sectionHasRows.at(i);
+        if (!visible && !searching) {
+            visible = !std::any_of(m_rows.cbegin(), m_rows.cend(), [i](const Row &row) { return row.section == i; });
+        }
+        section.form->setRowVisible(section.heading, visible);
+        for (QWidget *extra : section.extras) {
+            section.form->setRowVisible(extra, visible && !searching);
+        }
+    }
+
+    int firstMatch = -1;
+    for (int i = 0; i < m_pages.size(); ++i) {
+        const bool visible = !searching || pageHasRows.at(i);
+        m_pages.at(i).item->setHidden(!visible);
+        if (visible && firstMatch < 0) {
+            firstMatch = i;
+        }
+    }
+    m_stack->setVisible(firstMatch >= 0);
+    m_noResults->setVisible(firstMatch < 0);
+    if (firstMatch >= 0 && (m_nav->currentRow() < 0 || m_nav->currentItem()->isHidden())) {
+        m_nav->setCurrentRow(firstMatch);
+    }
+}
+
+void OverviewSettingsWidget::updateRowStates()
+{
+    const Cfg cfg = config();
+    for (Row &row : m_rows) {
+        row.changed = !row.isDefault(cfg);
+        row.reset->setVisible(row.changed);
+        const bool enabled = !row.enabled || row.enabled(cfg);
+        row.field->setEnabled(enabled);
+        if (QWidget *label = row.form->labelForField(row.line)) {
+            label->setEnabled(enabled);
+        }
+    }
+}
+
+void OverviewSettingsWidget::onEdited()
+{
+    if (m_updating) {
+        return;
+    }
+    updateRowStates();
+    Q_EMIT changed();
+}
+
+void OverviewSettingsWidget::setConfig(const Cfg &rawCfg)
+{
+    m_base = OverviewConfig::clampOverviewConfig(rawCfg);
+    m_updating = true;
+    for (const Row &row : std::as_const(m_rows)) {
+        row.load(m_base);
+    }
+    m_updating = false;
+    updateRowStates();
+    updateVisibility();
+}
+
+Cfg OverviewSettingsWidget::config() const
+{
+    Cfg cfg = m_base;
+    for (const Row &row : m_rows) {
+        row.store(cfg);
+    }
+    return OverviewConfig::clampOverviewConfig(cfg);
 }
 
 void OverviewSettingsWidget::refreshIntegrationStatus()
@@ -751,8 +1030,7 @@ void OverviewSettingsWidget::refreshIntegrationStatus()
         || QFileInfo::exists(backupDir + QStringLiteral("/kwinrc.orig"))
         || QFileInfo::exists(backupDir + QStringLiteral("/kglobalshortcutsrc.orig"));
 
-    m_restoreStockBtn->setEnabled(hasBackup);
-
+    // Machine-readable summary, also used by scripts/verify-kwin-runtime.sh
     QString status = QStringLiteral("Effect enabled: %1  |  Conflicting effects disabled: %2  |  Standalone Meta bound: %3")
                          .arg(effectEnabled ? QStringLiteral("Yes") : QStringLiteral("No"),
                               conflictsDisabled ? QStringLiteral("Yes") : QStringLiteral("No"),
@@ -760,7 +1038,26 @@ void OverviewSettingsWidget::refreshIntegrationStatus()
     if (hasBackup) {
         status += QStringLiteral("  |  Backup: Ready");
     }
-    m_integrationStatusLabel->setText(status);
+    m_statusTitle->setProperty("status", status);
+
+    const bool complete = effectEnabled && conflictsDisabled && metaBound;
+    m_statusTitle->setText(complete ? QStringLiteral("Plasma Plus is set up")
+                                    : (effectEnabled ? QStringLiteral("Plasma Plus is on, but setup is not finished")
+                                                     : QStringLiteral("Plasma Plus is turned off")));
+    const auto setCheck = [](const CheckLine &line, bool ok) {
+        QLabel *icon = line.icon;
+        line.text->setText(ok ? line.good : line.bad);
+        const QIcon image = QIcon::fromTheme(ok ? QStringLiteral("emblem-ok-symbolic") : QStringLiteral("emblem-important-symbolic"),
+                                             icon->style()->standardIcon(ok ? QStyle::SP_DialogApplyButton : QStyle::SP_MessageBoxWarning));
+        icon->setPixmap(image.pixmap(16, 16));
+    };
+    setCheck(m_checkEffect, effectEnabled);
+    setCheck(m_checkMeta, metaBound);
+    setCheck(m_checkConflicts, conflictsDisabled);
+
+    m_applyQuickSetupBtn->setEnabled(!complete);
+    m_restoreStockBtn->setEnabled(hasBackup);
+    m_setupComplete = complete;
 }
 
 void OverviewSettingsWidget::applyQuickSetup()
@@ -988,243 +1285,4 @@ void OverviewSettingsWidget::restoreStockDefaults()
     emitPlasmaPlusReloadSignal();
     refreshIntegrationStatus();
     Q_EMIT integrationRestored();
-}
-
-QComboBox *OverviewSettingsWidget::createActionCombo(QWidget *parent)
-{
-    auto *combo = new QComboBox(parent);
-    combo->addItem(QStringLiteral("Disabled"), OverviewConfig::Disabled);
-    combo->addItem(QStringLiteral("Stage up (Desktop -> Overview -> App Grid)"), OverviewConfig::StageAdvance);
-    combo->addItem(QStringLiteral("Stage down (App Grid -> Overview -> Desktop)"), OverviewConfig::StageRetreat);
-    combo->addItem(QStringLiteral("Open Overview"), OverviewConfig::OverviewOpen);
-    combo->addItem(QStringLiteral("Close Overview"), OverviewConfig::OverviewClose);
-    combo->addItem(QStringLiteral("Toggle Overview"), OverviewConfig::OverviewToggle);
-    combo->addItem(QStringLiteral("Open App Grid"), OverviewConfig::AppsOpen);
-    combo->addItem(QStringLiteral("Close App Grid"), OverviewConfig::AppsClose);
-    combo->addItem(QStringLiteral("Toggle App Grid"), OverviewConfig::AppsToggle);
-    combo->addItem(QStringLiteral("Next virtual desktop"), OverviewConfig::NextDesktop);
-    combo->addItem(QStringLiteral("Previous virtual desktop"), OverviewConfig::PrevDesktop);
-    return combo;
-}
-
-QComboBox *OverviewSettingsWidget::createAlignmentCombo(QWidget *parent, bool vertical)
-{
-    auto *combo = new QComboBox(parent);
-    combo->addItem(QStringLiteral("Center"), OverviewConfig::AlignCenter);
-    combo->addItem(vertical ? QStringLiteral("Top") : QStringLiteral("Left"), OverviewConfig::AlignStart);
-    combo->addItem(vertical ? QStringLiteral("Bottom") : QStringLiteral("Right"), OverviewConfig::AlignEnd);
-    return combo;
-}
-
-void OverviewSettingsWidget::setComboByData(QComboBox *combo, int value)
-{
-    const int idx = combo->findData(value);
-    combo->setCurrentIndex(idx >= 0 ? idx : 0);
-}
-
-void OverviewSettingsWidget::emitChangedIfReady()
-{
-    if (!m_updating) {
-        Q_EMIT changed();
-    }
-}
-
-void OverviewSettingsWidget::updateLayoutModeHints()
-{
-    m_verticalHint->setVisible(m_workspaceLayoutMode->currentData().toInt() == OverviewConfig::ForceVerticalWorkspaces);
-}
-
-void OverviewSettingsWidget::updateStripControlsEnabled()
-{
-    const bool enabled = m_showStrip->isChecked();
-    m_stripPosition->setEnabled(enabled);
-    m_stripAlignment->setEnabled(enabled);
-    m_stripScalePct->setEnabled(enabled);
-    m_showWorkspaceLabels->setEnabled(enabled);
-    m_showStripInApps->setEnabled(enabled);
-}
-
-void OverviewSettingsWidget::updatePeekControlsEnabled()
-{
-    m_adjacentPeekSizePct->setEnabled(m_showPeeks->isChecked());
-}
-
-void OverviewSettingsWidget::updateWheelControlsEnabled()
-{
-    m_invertOverviewWheel->setEnabled(m_overviewWheelDesktop->isChecked());
-}
-
-void OverviewSettingsWidget::updateSearchControlsEnabled()
-{
-    const bool enabled = m_searchBarPosition->currentData().toInt() != OverviewConfig::SearchPosDisabled;
-    m_searchBarAlignment->setEnabled(enabled);
-    m_searchBarWidthPct->setEnabled(enabled);
-}
-
-void OverviewSettingsWidget::updateCloseOnDockClickEnabled()
-{
-    m_closeOnDockClick->setEnabled(m_panelsMode->currentData().toInt() != OverviewConfig::NoPanels);
-}
-
-void OverviewSettingsWidget::updateFolderControlsEnabled()
-{
-    const bool enabled = m_folderMode->currentData().toInt() != OverviewConfig::FoldersDisabled;
-    m_folderPopupPosition->setEnabled(enabled);
-    m_folderCols->setEnabled(enabled);
-    m_folderRows->setEnabled(enabled);
-    m_folderViewMode->setEnabled(enabled);
-}
-
-void OverviewSettingsWidget::setConfig(const OverviewConfig::OverviewConfig &rawCfg)
-{
-    const OverviewConfig::OverviewConfig cfg = OverviewConfig::clampOverviewConfig(rawCfg);
-    m_updating = true;
-
-    setComboByData(m_swipe3Up, cfg.swipe3Up);
-    setComboByData(m_swipe3Down, cfg.swipe3Down);
-    setComboByData(m_swipe3Left, cfg.swipe3Left);
-    setComboByData(m_swipe3Right, cfg.swipe3Right);
-    setComboByData(m_swipe4Up, cfg.swipe4Up);
-    setComboByData(m_swipe4Down, cfg.swipe4Down);
-    setComboByData(m_swipe4Left, cfg.swipe4Left);
-    setComboByData(m_swipe4Right, cfg.swipe4Right);
-
-    m_swipeGain->setValue(cfg.swipeGain);
-    m_swipeDeadzonePct->setValue(qRound(cfg.swipeDeadzone * 100.0));
-    m_swipeCommitPct->setValue(qRound(cfg.swipeCommitThreshold * 100.0));
-    m_swipeVelocity->setValue(cfg.swipeVelocityThreshold);
-    m_swipeCooldownMs->setValue(cfg.swipeCooldownMs);
-
-    setComboByData(m_workspaceLayoutMode, cfg.workspaceLayoutMode);
-    m_showPeeks->setChecked(cfg.showAdjacentPeeks);
-    m_adjacentPeekSizePct->setValue(cfg.adjacentPeekSizePct);
-    m_overviewWheelDesktop->setChecked(cfg.overviewWheelSwitchDesktop);
-    m_invertOverviewWheel->setChecked(cfg.invertOverviewWheel);
-
-    m_showStrip->setChecked(cfg.showWorkspaceStrip);
-    setComboByData(m_stripPosition, cfg.workspaceStripPosition);
-    setComboByData(m_stripAlignment, cfg.workspaceStripAlignment);
-    m_stripScalePct->setValue(cfg.workspaceStripScalePct);
-    m_showWorkspaceLabels->setChecked(cfg.showWorkspaceLabels);
-    m_showStripInApps->setChecked(cfg.showWorkspaceStripInApps);
-
-    setComboByData(m_searchBarPosition, cfg.searchBarPosition);
-    setComboByData(m_searchBarAlignment, cfg.searchBarAlignment);
-    m_searchBarWidthPct->setValue(cfg.searchBarWidthPct);
-
-    m_showWindowTitles->setChecked(cfg.showWindowTitles);
-    m_showWindowCloseButtons->setChecked(cfg.showWindowCloseButtons);
-    m_showStageFrame->setChecked(cfg.showStageFrame);
-    m_windowHeapPadding->setValue(cfg.windowHeapPadding);
-    setComboByData(m_backdropClickAction, cfg.backdropClickAction);
-
-    setComboByData(m_panelsMode, cfg.systemPanelsMode);
-    m_closeOnDockClick->setChecked(cfg.closeOnDockClick);
-    m_closeOnAppGridClick->setChecked(cfg.closeOnAppGridClick);
-    m_closeOnMetaNumber->setChecked(cfg.closeOnMetaNumber);
-    m_doubleTapMetaApps->setChecked(cfg.doubleTapMetaApps);
-
-    setComboByData(m_appGridOrientation, cfg.appGridOrientation);
-    setComboByData(m_appGridScrollAxis, cfg.appGridScrollAxis);
-    setComboByData(m_appGridHAlignment, cfg.appGridHAlignment);
-    setComboByData(m_appGridVAlignment, cfg.appGridVAlignment);
-    m_appGridWidthPct->setValue(cfg.appGridWidthPct);
-    m_appGridHeightPct->setValue(cfg.appGridHeightPct);
-    m_gridCols->setValue(cfg.appGridColumns);
-    m_gridRows->setValue(cfg.appGridRows);
-    m_appGridIconScalePct->setValue(cfg.appGridIconScalePct);
-    m_showAppLabels->setChecked(cfg.showAppLabels);
-    setComboByData(m_pageDotsPosition, cfg.pageDotsPosition);
-    m_hideDockedApps->setChecked(cfg.hideDockedAppsInGrid);
-    m_appGridFreePlacement->setChecked(cfg.appGridFreePlacement);
-    m_showSortPageContextMenu->setChecked(cfg.showSortPageContextMenu);
-
-    setComboByData(m_folderMode, cfg.folderMode);
-    setComboByData(m_folderPopupPosition, cfg.folderPopupPosition);
-    m_folderCols->setValue(cfg.folderColumns);
-    m_folderRows->setValue(cfg.folderRows);
-    setComboByData(m_folderViewMode, cfg.folderViewMode);
-
-    updateLayoutModeHints();
-    updateStripControlsEnabled();
-    updatePeekControlsEnabled();
-    updateWheelControlsEnabled();
-    updateSearchControlsEnabled();
-    updateCloseOnDockClickEnabled();
-    updateFolderControlsEnabled();
-    m_updating = false;
-}
-
-OverviewConfig::OverviewConfig OverviewSettingsWidget::config() const
-{
-    OverviewConfig::OverviewConfig cfg;
-    cfg.swipe3Up = m_swipe3Up->currentData().toInt();
-    cfg.swipe3Down = m_swipe3Down->currentData().toInt();
-    cfg.swipe3Left = m_swipe3Left->currentData().toInt();
-    cfg.swipe3Right = m_swipe3Right->currentData().toInt();
-    cfg.swipe4Up = m_swipe4Up->currentData().toInt();
-    cfg.swipe4Down = m_swipe4Down->currentData().toInt();
-    cfg.swipe4Left = m_swipe4Left->currentData().toInt();
-    cfg.swipe4Right = m_swipe4Right->currentData().toInt();
-
-    cfg.swipeGain = m_swipeGain->value();
-    cfg.swipeDeadzone = static_cast<double>(m_swipeDeadzonePct->value()) / 100.0;
-    cfg.swipeCommitThreshold = static_cast<double>(m_swipeCommitPct->value()) / 100.0;
-    cfg.swipeVelocityThreshold = m_swipeVelocity->value();
-    cfg.swipeCooldownMs = m_swipeCooldownMs->value();
-
-    cfg.workspaceLayoutMode = m_workspaceLayoutMode->currentData().toInt();
-    cfg.workspaceOrientation = (cfg.workspaceLayoutMode == OverviewConfig::ForceVerticalWorkspaces)
-        ? OverviewConfig::Vertical
-        : OverviewConfig::Horizontal;
-    cfg.showAdjacentPeeks = m_showPeeks->isChecked();
-    cfg.adjacentPeekSizePct = m_adjacentPeekSizePct->value();
-    cfg.overviewWheelSwitchDesktop = m_overviewWheelDesktop->isChecked();
-    cfg.invertOverviewWheel = m_invertOverviewWheel->isChecked();
-
-    cfg.showWorkspaceStrip = m_showStrip->isChecked();
-    cfg.workspaceStripPosition = m_stripPosition->currentData().toInt();
-    cfg.workspaceStripAlignment = m_stripAlignment->currentData().toInt();
-    cfg.workspaceStripScalePct = m_stripScalePct->value();
-    cfg.showWorkspaceLabels = m_showWorkspaceLabels->isChecked();
-    cfg.showWorkspaceStripInApps = m_showStripInApps->isChecked();
-
-    cfg.searchBarPosition = m_searchBarPosition->currentData().toInt();
-    cfg.searchBarAlignment = m_searchBarAlignment->currentData().toInt();
-    cfg.searchBarWidthPct = m_searchBarWidthPct->value();
-
-    cfg.showWindowTitles = m_showWindowTitles->isChecked();
-    cfg.showWindowCloseButtons = m_showWindowCloseButtons->isChecked();
-    cfg.showStageFrame = m_showStageFrame->isChecked();
-    cfg.windowHeapPadding = m_windowHeapPadding->value();
-    cfg.backdropClickAction = m_backdropClickAction->currentData().toInt();
-
-    cfg.systemPanelsMode = m_panelsMode->currentData().toInt();
-    cfg.closeOnDockClick = m_closeOnDockClick->isChecked();
-    cfg.closeOnAppGridClick = m_closeOnAppGridClick->isChecked();
-    cfg.closeOnMetaNumber = m_closeOnMetaNumber->isChecked();
-    cfg.doubleTapMetaApps = m_doubleTapMetaApps->isChecked();
-
-    cfg.appGridOrientation = m_appGridOrientation->currentData().toInt();
-    cfg.appGridScrollAxis = m_appGridScrollAxis->currentData().toInt();
-    cfg.appGridHAlignment = m_appGridHAlignment->currentData().toInt();
-    cfg.appGridVAlignment = m_appGridVAlignment->currentData().toInt();
-    cfg.appGridWidthPct = m_appGridWidthPct->value();
-    cfg.appGridHeightPct = m_appGridHeightPct->value();
-    cfg.appGridColumns = m_gridCols->value();
-    cfg.appGridRows = m_gridRows->value();
-    cfg.appGridIconScalePct = m_appGridIconScalePct->value();
-    cfg.showAppLabels = m_showAppLabels->isChecked();
-    cfg.pageDotsPosition = m_pageDotsPosition->currentData().toInt();
-    cfg.hideDockedAppsInGrid = m_hideDockedApps->isChecked();
-    cfg.appGridFreePlacement = m_appGridFreePlacement->isChecked();
-    cfg.showSortPageContextMenu = m_showSortPageContextMenu->isChecked();
-
-    cfg.folderMode = m_folderMode->currentData().toInt();
-    cfg.folderPopupPosition = m_folderPopupPosition->currentData().toInt();
-    cfg.folderColumns = m_folderCols->value();
-    cfg.folderRows = m_folderRows->value();
-    cfg.folderViewMode = m_folderViewMode->currentData().toInt();
-
-    return OverviewConfig::clampOverviewConfig(cfg);
 }

@@ -27,6 +27,7 @@ Item {
     anchors.rightMargin: primaryLayer.appsStageRight
     z: 12
 
+    readonly property real labelScale: container.opt.AppLabelScalePct / 100.0
     readonly property int effectiveDotsPos: container.pageDotsPosition === 0
                                             ? (container.isVerticalAppGrid ? 4 : 1)
                                             : container.pageDotsPosition
@@ -821,7 +822,7 @@ Item {
 
     Timer {
         id: folderEdgePageTimer
-        interval: 420
+        interval: container.opt.DragPageDelayMs
         repeat: true
         onTriggered: {
             if (appGridStage.folderDragIndex < 0 || appGridStage.folderEdgeDir === 0) {
@@ -839,7 +840,7 @@ Item {
 
     Timer {
         id: edgePageTimer
-        interval: 420
+        interval: container.opt.DragPageDelayMs
         repeat: true
         onTriggered: {
             if (appGridStage.draggingGridPage < 0 || appGridStage.pendingEdgeDir === 0) {
@@ -898,7 +899,7 @@ Item {
         if (delta === 0) {
             return
         }
-        wheelAccum += delta
+        wheelAccum += container.opt.InvertAppGridWheel ? -delta : delta
         wheelResetTimer.restart()
 
         if (wheelAccum <= -35) {
@@ -966,7 +967,13 @@ Item {
         highlightMoveDuration: container.mainDuration
         boundsBehavior: Flickable.StopAtBounds
         clip: true
-        onCurrentIndexChanged: appGridStage.closeContextMenu()
+        onCurrentIndexChanged: {
+            appGridStage.closeContextMenu()
+            if (pageRestored) {
+                controller.lastAppGridPage = Math.max(0, currentIndex)
+            }
+        }
+        property bool pageRestored: false
 
         property bool gridReady: false
         readonly property bool shouldPopulateGrid: container.ovFactor > 0.85
@@ -979,7 +986,9 @@ Item {
                 return
             }
             const hadItems = appPagesModel.count > 0
-            const savedIndex = hadItems ? Math.max(0, currentIndex) : 0
+            const savedIndex = hadItems
+                               ? Math.max(0, currentIndex)
+                               : (container.opt.AppGridRememberPage ? controller.lastAppGridPage : 0)
             while (appPagesModel.count < targetCount) {
                 appPagesModel.append({ pageSlot: appPagesModel.count })
             }
@@ -990,6 +999,10 @@ Item {
                 const targetIndex = Math.min(savedIndex, targetCount - 1)
                 if (currentIndex !== targetIndex) {
                     currentIndex = targetIndex
+                }
+                if (!pageRestored) {
+                    positionViewAtIndex(targetIndex, ListView.SnapPosition)
+                    pageRestored = true
                 }
             }
         }
@@ -1074,7 +1087,7 @@ Item {
                         readonly property bool isEmptyDropTarget: isEmptySlot && appGridStage.draggingGridPage >= 0 && appGridStage.hoverGridPage === pageDelegate.index && appGridStage.hoverGridSlot === index && !appGridStage.hoverIsMerge
                         readonly property bool isSwapHover: !isEmptySlot && appGridStage.isFreePlacement && appGridStage.draggingGridPage >= 0 && !appGridStage.hoverIsMerge && appGridStage.hoverGridPage === pageDelegate.index && appGridStage.hoverGridSlot === index && !isBeingDragged
                         readonly property real labelReserve: container.showAppLabels
-                                                             ? (Kirigami.Units.gridUnit * 2.1 + Kirigami.Units.smallSpacing * 2)
+                                                             ? (Kirigami.Units.gridUnit * 1.05 * container.opt.AppLabelLines * appGridStage.labelScale + Kirigami.Units.smallSpacing * 2)
                                                              : 0
                         readonly property real maxAllowedIcon: Math.max(Kirigami.Units.iconSizes.medium,
                                                                        Math.min(iconGrid.cellW - Kirigami.Units.largeSpacing * 2,
@@ -1172,10 +1185,11 @@ Item {
                                     width: parent.width
                                     horizontalAlignment: Text.AlignHCenter
                                     text: appTile.entry.name || ""
-                                    font: Kirigami.Theme.smallFont
+                                    font.family: Kirigami.Theme.smallFont.family
+                                    font.pointSize: Kirigami.Theme.smallFont.pointSize * appGridStage.labelScale
                                     color: container.sysText
                                     elide: Text.ElideRight
-                                    maximumLineCount: 2
+                                    maximumLineCount: container.opt.AppLabelLines
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -1385,7 +1399,7 @@ Item {
         scale: 1.06
 
         readonly property real labelReserve: container.showAppLabels
-                                             ? (Kirigami.Units.gridUnit * 2.1 + Kirigami.Units.smallSpacing * 2)
+                                             ? (Kirigami.Units.gridUnit * 1.05 * container.opt.AppLabelLines * appGridStage.labelScale + Kirigami.Units.smallSpacing * 2)
                                              : 0
         readonly property real maxAllowedIcon: Math.max(Kirigami.Units.iconSizes.medium,
                                                        Math.min(width - Kirigami.Units.largeSpacing * 2,
@@ -1443,10 +1457,11 @@ Item {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 text: appGridStage.draggingItemData.name || ""
-                font: Kirigami.Theme.smallFont
+                font.family: Kirigami.Theme.smallFont.family
+                font.pointSize: Kirigami.Theme.smallFont.pointSize * appGridStage.labelScale
                 color: container.sysText
                 elide: Text.ElideRight
-                maximumLineCount: 2
+                maximumLineCount: container.opt.AppLabelLines
                 wrapMode: Text.WordWrap
             }
         }
@@ -1482,8 +1497,8 @@ Item {
 
             Kirigami.Icon {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: Kirigami.Units.iconSizes.large
-                height: Kirigami.Units.iconSizes.large
+                width: Math.round(Kirigami.Units.iconSizes.large * container.opt.FolderIconScalePct / 100.0)
+                height: Math.round(Kirigami.Units.iconSizes.large * container.opt.FolderIconScalePct / 100.0)
                 source: appGridStage.folderDragApp.iconName || "application-x-executable"
             }
 
@@ -1491,10 +1506,11 @@ Item {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 text: appGridStage.folderDragApp.name || ""
-                font: Kirigami.Theme.smallFont
+                font.family: Kirigami.Theme.smallFont.family
+                font.pointSize: Kirigami.Theme.smallFont.pointSize * appGridStage.labelScale
                 color: container.sysText
                 elide: Text.ElideRight
-                maximumLineCount: 2
+                maximumLineCount: container.opt.AppLabelLines
                 wrapMode: Text.WordWrap
             }
         }

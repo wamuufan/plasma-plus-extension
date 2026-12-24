@@ -2,15 +2,24 @@
 
 #include "overviewconfig.h"
 
+#include <QList>
+#include <QStringList>
 #include <QWidget>
 
-class QCheckBox;
-class QComboBox;
-class QDoubleSpinBox;
-class QLabel;
-class QPushButton;
-class QSpinBox;
+#include <functional>
 
+class QCheckBox;
+class QFormLayout;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
+class QPushButton;
+class QStackedWidget;
+class QToolButton;
+class QVBoxLayout;
+
+// The settings page: page list with search on the left, one form per page on the right.
 class OverviewSettingsWidget : public QWidget
 {
     Q_OBJECT
@@ -26,97 +35,90 @@ Q_SIGNALS:
     void changed();
     void integrationRestored();
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
-    QComboBox *createActionCombo(QWidget *parent);
-    QComboBox *createAlignmentCombo(QWidget *parent, bool vertical);
-    void setComboByData(QComboBox *combo, int value);
-    void emitChangedIfReady();
-    void updateLayoutModeHints();
-    void updateStripControlsEnabled();
-    void updatePeekControlsEnabled();
-    void updateWheelControlsEnabled();
-    void updateSearchControlsEnabled();
-    void updateCloseOnDockClickEnabled();
-    void updateFolderControlsEnabled();
+    using Cfg = OverviewConfig::OverviewConfig;
+
+    struct CheckLine {
+        QLabel *icon = nullptr;
+        QLabel *text = nullptr;
+        QString good;
+        QString bad;
+    };
+    struct Choice {
+        QString text;
+        int value;
+    };
+    struct Page {
+        QString title;
+        QListWidgetItem *item;
+    };
+    struct Section {
+        QString title;
+        QFormLayout *form;
+        QWidget *heading;
+        QList<QWidget *> extras = {}; // notes and buttons
+    };
+    struct Row {
+        int page = 0;
+        int section = 0;
+        QFormLayout *form = nullptr;
+        QWidget *line = nullptr;
+        QWidget *field = nullptr;
+        QToolButton *reset = nullptr;
+        QString key;
+        QString searchText;
+        bool advanced = false;
+        bool changed = false;
+        std::function<void(const Cfg &)> load;
+        std::function<void(Cfg &)> store;
+        std::function<bool(const Cfg &)> isDefault;
+        std::function<bool(const Cfg &)> enabled; // empty = always
+    };
+
+    void addPage(const QString &title, const QString &icon);
+    void addSection(const QString &title);
+    QLabel *addNote(const QString &text);
+    QPushButton *addButton(const QString &text, const QString &icon);
+    // The returned reference is only valid until the next row is added
+    Row &addRow(const char *key, const QString &label, QWidget *field);
+    Row &addCheck(bool Cfg::*member, const QString &label);
+    Row &addChoice(int Cfg::*member, const QString &label, const QList<Choice> &choices);
+    Row &addNumber(int Cfg::*member, const QString &label, const QString &suffix, int step, const QString &zeroText = QString());
+    Row &addDecimal(double Cfg::*member, const QString &label, double displayFactor, const QString &suffix, double step, int decimals);
+    static const char *optionKey(int Cfg::*member);
+    static const OverviewConfig::IntField *intField(int Cfg::*member);
+    void keepWheelForScrolling(QWidget *widget);
+
+    void buildSetupPage();
+    void updateVisibility();
+    void updateRowStates();
+    void onEdited();
+    void resetAppGridLayout();
     void applyQuickSetup();
     void restoreStockDefaults();
 
+    Cfg m_base;
     bool m_updating = false;
+    bool m_setupComplete = false;
+    QList<Page> m_pages;
+    QList<Section> m_sections;
+    QList<Row> m_rows;
 
-    // Quick System Integration
-    QLabel *m_integrationStatusLabel = nullptr;
+    QLineEdit *m_search = nullptr;
+    QListWidget *m_nav = nullptr;
+    QCheckBox *m_advanced = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    QLabel *m_noResults = nullptr;
+    QVBoxLayout *m_pageLayout = nullptr; // page being built
+    QFormLayout *m_form = nullptr;
+
+    QLabel *m_statusTitle = nullptr;
+    CheckLine m_checkEffect;
+    CheckLine m_checkMeta;
+    CheckLine m_checkConflicts;
     QPushButton *m_applyQuickSetupBtn = nullptr;
     QPushButton *m_restoreStockBtn = nullptr;
-
-    // Tab 1: Touchpad Gestures
-    QComboBox *m_swipe3Up = nullptr;
-    QComboBox *m_swipe3Down = nullptr;
-    QComboBox *m_swipe3Left = nullptr;
-    QComboBox *m_swipe3Right = nullptr;
-    QComboBox *m_swipe4Up = nullptr;
-    QComboBox *m_swipe4Down = nullptr;
-    QComboBox *m_swipe4Left = nullptr;
-    QComboBox *m_swipe4Right = nullptr;
-
-    QDoubleSpinBox *m_swipeGain = nullptr;
-    QSpinBox *m_swipeDeadzonePct = nullptr;
-    QSpinBox *m_swipeCommitPct = nullptr;
-    QDoubleSpinBox *m_swipeVelocity = nullptr;
-    QSpinBox *m_swipeCooldownMs = nullptr;
-
-    // Tab 2: Workspaces & Strip
-    QComboBox *m_workspaceLayoutMode = nullptr;
-    QLabel *m_verticalHint = nullptr;
-    QPushButton *m_openVirtualDesktopsBtn = nullptr;
-    QCheckBox *m_showPeeks = nullptr;
-    QSpinBox *m_adjacentPeekSizePct = nullptr;
-    QCheckBox *m_overviewWheelDesktop = nullptr;
-    QCheckBox *m_invertOverviewWheel = nullptr;
-
-    QCheckBox *m_showStrip = nullptr;
-    QComboBox *m_stripPosition = nullptr;
-    QComboBox *m_stripAlignment = nullptr;
-    QSpinBox *m_stripScalePct = nullptr;
-    QCheckBox *m_showWorkspaceLabels = nullptr;
-    QCheckBox *m_showStripInApps = nullptr;
-
-    // Tab 3: Layout & Behavior
-    QComboBox *m_searchBarPosition = nullptr;
-    QComboBox *m_searchBarAlignment = nullptr;
-    QSpinBox *m_searchBarWidthPct = nullptr;
-
-    QCheckBox *m_showWindowTitles = nullptr;
-    QCheckBox *m_showWindowCloseButtons = nullptr;
-    QCheckBox *m_showStageFrame = nullptr;
-    QSpinBox *m_windowHeapPadding = nullptr;
-    QComboBox *m_backdropClickAction = nullptr;
-
-    QComboBox *m_panelsMode = nullptr;
-    QCheckBox *m_closeOnDockClick = nullptr;
-    QCheckBox *m_closeOnAppGridClick = nullptr;
-    QCheckBox *m_closeOnMetaNumber = nullptr;
-    QCheckBox *m_doubleTapMetaApps = nullptr;
-
-    // Tab 4: App Grid & Folders
-    QComboBox *m_appGridOrientation = nullptr;
-    QComboBox *m_appGridScrollAxis = nullptr;
-    QComboBox *m_appGridHAlignment = nullptr;
-    QComboBox *m_appGridVAlignment = nullptr;
-    QSpinBox *m_appGridWidthPct = nullptr;
-    QSpinBox *m_appGridHeightPct = nullptr;
-    QSpinBox *m_gridCols = nullptr;
-    QSpinBox *m_gridRows = nullptr;
-    QSpinBox *m_appGridIconScalePct = nullptr;
-    QCheckBox *m_showAppLabels = nullptr;
-    QComboBox *m_pageDotsPosition = nullptr;
-    QCheckBox *m_hideDockedApps = nullptr;
-    QCheckBox *m_appGridFreePlacement = nullptr;
-    QCheckBox *m_showSortPageContextMenu = nullptr;
-
-    QComboBox *m_folderMode = nullptr;
-    QComboBox *m_folderPopupPosition = nullptr;
-    QSpinBox *m_folderCols = nullptr;
-    QSpinBox *m_folderRows = nullptr;
-    QComboBox *m_folderViewMode = nullptr;
-    QPushButton *m_resetLayoutBtn = nullptr;
 };

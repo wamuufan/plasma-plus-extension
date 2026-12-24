@@ -33,6 +33,9 @@ FocusScope {
     readonly property Item searchInput: primaryLayer ? primaryLayer.searchInput : null
     readonly property Item searchResultsList: primaryLayer ? primaryLayer.searchResultsList : null
 
+    // All options by kwinrc key, see src/overviewconfig.h
+    readonly property var opt: controller.options
+
     readonly property color sysBg: Kirigami.Theme.backgroundColor
     readonly property color sysAltBg: Kirigami.Theme.alternateBackgroundColor
     readonly property color sysText: Kirigami.Theme.textColor
@@ -44,9 +47,10 @@ FocusScope {
     readonly property bool isDarkScheme: sysBg.hslLightness < 0.5
 
     // Derived dynamic frosted-glass palette (zero hardcoded RGB values)
-    readonly property color glassSurface: Qt.alpha(sysBg, isDarkScheme ? 0.62 : 0.76)
-    readonly property color glassSurfaceStrong: Qt.alpha(sysBg, isDarkScheme ? 0.78 : 0.86)
-    readonly property color glassSurfaceSubtle: Qt.alpha(sysAltBg, isDarkScheme ? 0.34 : 0.48)
+    readonly property real surfaceOpacity: opt.SurfaceOpacityPct / 100.0
+    readonly property color glassSurface: Qt.alpha(sysBg, Math.min(1.0, (isDarkScheme ? 0.62 : 0.76) * surfaceOpacity))
+    readonly property color glassSurfaceStrong: Qt.alpha(sysBg, Math.min(1.0, (isDarkScheme ? 0.78 : 0.86) * surfaceOpacity))
+    readonly property color glassSurfaceSubtle: Qt.alpha(sysAltBg, Math.min(1.0, (isDarkScheme ? 0.34 : 0.48) * surfaceOpacity))
     readonly property color glassHover: Qt.alpha(sysText, isDarkScheme ? 0.14 : 0.10)
     readonly property color glassPressed: Qt.alpha(sysText, isDarkScheme ? 0.22 : 0.16)
     readonly property color glassBorder: Qt.alpha(sysText, isDarkScheme ? 0.16 : 0.18)
@@ -55,9 +59,10 @@ FocusScope {
     readonly property color accentBorder: Qt.alpha(sysAccent, 0.88)
 
     // KDE Plasma / Breeze corner radius tokens
-    readonly property real plasmaFrameRadius: Math.max(4, Kirigami.Units.cornerRadius)
-    readonly property real plasmaCardRadius: Math.max(6, Kirigami.Units.cornerRadius * 1.5)
-    readonly property real plasmaPopupRadius: Math.max(8, Kirigami.Units.cornerRadius * 2)
+    readonly property real radiusScale: opt.CornerRadiusPct / 100.0
+    readonly property real plasmaFrameRadius: Math.max(4, Kirigami.Units.cornerRadius) * radiusScale
+    readonly property real plasmaCardRadius: Math.max(6, Kirigami.Units.cornerRadius * 1.5) * radiusScale
+    readonly property real plasmaPopupRadius: Math.max(8, Kirigami.Units.cornerRadius * 2) * radiusScale
 
     // System-derived durations (scales automatically with KDE Animation Speed slider)
     readonly property int mainDuration: Math.max(0, controller.animationDuration)
@@ -432,7 +437,7 @@ FocusScope {
         } else if (container.searchBarPosition !== 3 && event.key === Qt.Key_Backspace && searchInput.text.length > 0 && !searchInput.activeFocus) {
             editSearchText(controller.searchText.slice(0, -1))
             event.accepted = true
-        } else if (container.searchBarPosition !== 3 && event.text.length > 0 && event.text >= " " && event.text !== "\u007f" && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        } else if (container.searchBarPosition !== 3 && (container.opt.TypeToSearch || container.searchBarPosition === 2) && event.text.length > 0 && event.text >= " " && event.text !== "\u007f" && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
                    && event.key !== Qt.Key_Escape && event.key !== Qt.Key_Tab && !searchInput.activeFocus) {
             editSearchText(controller.searchText + event.text)
             event.accepted = true
@@ -492,7 +497,7 @@ FocusScope {
     // Flat, uniform system-palette ambient glass scrim (avoids 8-bit gradient banding)
     Rectangle {
         anchors.fill: parent
-        color: Qt.alpha(container.sysBg, (container.isDarkScheme ? 0.30 : 0.24) * container.ovFactor)
+        color: Qt.alpha(container.sysBg, Math.min(1.0, (container.isDarkScheme ? 0.30 : 0.24) * container.opt.BackgroundTintPct / 100.0) * container.ovFactor)
     }
 
     // Click empty backdrop according to configured BackdropClickAction
@@ -585,7 +590,7 @@ FocusScope {
         desktop: container.currentDesktop
         screenName: targetScreen.name
         activity: KWinComponents.Workspace.currentActivity
-        minimizedWindows: true
+        minimizedWindows: container.opt.ShowMinimizedWindows
         windowType: ~KWinComponents.WindowFilterModel.Dock &
                     ~KWinComponents.WindowFilterModel.Desktop &
                     ~KWinComponents.WindowFilterModel.Notification &

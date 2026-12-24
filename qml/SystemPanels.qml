@@ -51,16 +51,17 @@ Item {
             height: model.window.height
             opacity: wasHiddenOnOpen ? container.ovFactor : 1.0
 
-            // Absorb stray QML clicks during opening/closing frames so they never hit backdrop
+            // The real panel gets no input while the scene is open: the controller closes the
+            // scene and repeats the click there.
             MouseArea {
                 anchors.fill: parent
                 acceptedButtons: Qt.AllButtons
                 onPressed: function(mouse) { mouse.accepted = true }
                 onClicked: function(mouse) {
                     mouse.accepted = true
-                    if (panelThumb.isBottomPanel && controller.closeOnDockClick) {
-                        controller.deactivate()
-                    }
+                    controller.requestPanelClick(model.window,
+                                                 Qt.point(model.window.x + mouse.x, model.window.y + mouse.y),
+                                                 mouse.button, panelThumb.isBottomPanel)
                 }
             }
         }

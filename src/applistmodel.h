@@ -83,6 +83,9 @@ public:
     QString filterText() const { return m_filterText; }
     void setFilterText(const QString &text);
 
+    // maxResults 0 = unlimited
+    void setSearchOptions(int maxResults, bool includeHidden);
+
     bool hideDockedApps() const { return m_hideDockedApps; }
     void setHideDockedApps(bool hide);
 
@@ -172,6 +175,8 @@ private:
     QStringList m_localePrefs;
     QLocale m_activeLocale;
 
+    int m_searchMaxResults = 0;
+    bool m_searchHiddenApps = true;
     bool m_hideDockedApps = true;
     int m_maxItemsPerPage = 24;
     bool m_freePlacement = true;

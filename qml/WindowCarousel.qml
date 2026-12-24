@@ -28,7 +28,7 @@ Item {
     visible: true
     enabled: !container.searching && container.windowStageAppsFade > 0.05 && !controller.appsMode
 
-    readonly property real sidePeekGap: Kirigami.Units.largeSpacing * 2
+    readonly property real sidePeekGap: container.opt.DesktopGap
     readonly property real stageX: primaryLayer.stageLeft
     readonly property real stageY: primaryLayer.stageTop
     readonly property real stageW: Math.max(1, primaryLayer.width - primaryLayer.stageLeft - primaryLayer.stageRight)
@@ -115,7 +115,8 @@ Item {
             property real nudge: (!isCurrent && cardPeekDrop.containsDrag) ? 18 : ((!isCurrent && cardPeekMouse.containsMouse) ? 8 : 0)
             Behavior on nudge { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
 
-            property real hoverOpacity: isCurrent ? 1.0 : (cardPeekDrop.containsDrag ? 1.0 : (cardPeekMouse.containsMouse ? 0.92 : 0.72))
+            readonly property real peekOpacity: container.opt.AdjacentPeekOpacityPct / 100.0
+            property real hoverOpacity: isCurrent ? 1.0 : (cardPeekDrop.containsDrag ? 1.0 : (cardPeekMouse.containsMouse ? Math.max(0.92, peekOpacity) : peekOpacity))
             Behavior on hoverOpacity { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
 
             visible: (isCurrent || ((container.showAdjacentPeeks || isSwitching)
@@ -160,7 +161,7 @@ Item {
                 desktop: workspaceCard.desktop
                 screenName: targetScreen.name
                 windowModel: stackModel
-                minimizedWindows: true
+                minimizedWindows: container.opt.ShowMinimizedWindows
                 windowType: ~KWinComponents.WindowFilterModel.Dock &
                             ~KWinComponents.WindowFilterModel.Desktop &
                             ~KWinComponents.WindowFilterModel.Notification &
@@ -199,7 +200,7 @@ Item {
                     windowTitleVisible: workspaceCard.isCurrent && container.showWindowTitles
 
                     // Smooth shrink + translucency while dragging so drop targets stay clearly visible
-                    targetScale: activeDragHandler.active ? 0.42 : 1.0
+                    targetScale: activeDragHandler.active ? container.opt.DragWindowScalePct / 100.0 : 1.0
                     Behavior on targetScale {
                         NumberAnimation {
                             duration: container.quickDuration
@@ -210,7 +211,7 @@ Item {
                     Binding {
                         target: cardThumb.contentItem
                         property: "opacity"
-                        value: 0.72
+                        value: container.opt.DragWindowOpacityPct / 100.0
                         when: cardThumb.activeDragHandler.active
                     }
                 }

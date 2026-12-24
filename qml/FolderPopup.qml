@@ -36,7 +36,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: Qt.alpha(container.sysBg, 0.36)
+        color: Qt.alpha(container.sysBg, container.opt.FolderDimPct / 100.0)
     }
 
     MouseArea {
@@ -63,8 +63,10 @@ Item {
         readonly property int folderRows: container.folderRows
         readonly property int itemsPerFolderPage: folderCols * folderRows
         readonly property int folderPageCount: Math.max(1, Math.ceil(appGridStage.openFolderApps.length / itemsPerFolderPage))
-        readonly property real cellW: Math.round(Kirigami.Units.gridUnit * 6.4)
-        readonly property real cellH: Math.round(Kirigami.Units.gridUnit * 6.0)
+        readonly property real iconExtent: Math.round(Kirigami.Units.iconSizes.large * container.opt.FolderIconScalePct / 100.0)
+        readonly property real extraIconSpace: Math.max(0, iconExtent - Kirigami.Units.iconSizes.large)
+        readonly property real cellW: Math.round(Kirigami.Units.gridUnit * 6.4 + extraIconSpace)
+        readonly property real cellH: Math.round(Kirigami.Units.gridUnit * 6.0 + extraIconSpace)
         readonly property real dotsReserveH: container.folderViewMode === 0 ? Kirigami.Units.gridUnit * 1.4 : 0
 
         onFolderPageCountChanged: {
@@ -281,8 +283,8 @@ Item {
 
                                             Kirigami.Icon {
                                                 anchors.horizontalCenter: parent.horizontalCenter
-                                                width: Kirigami.Units.iconSizes.large
-                                                height: Kirigami.Units.iconSizes.large
+                                                width: folderPopup.iconExtent
+                                                height: folderPopup.iconExtent
                                                 source: pagedFolderAppTile.appEntry.iconName || "application-x-executable"
                                             }
 
@@ -426,8 +428,8 @@ Item {
 
                                         Kirigami.Icon {
                                             anchors.horizontalCenter: parent.horizontalCenter
-                                            width: Kirigami.Units.iconSizes.large
-                                            height: Kirigami.Units.iconSizes.large
+                                            width: folderPopup.iconExtent
+                                            height: folderPopup.iconExtent
                                             source: scrollFolderAppTile.appEntry.iconName || "application-x-executable"
                                         }
 

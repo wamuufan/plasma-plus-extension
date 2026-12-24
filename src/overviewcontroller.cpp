@@ -34,6 +34,7 @@ OverviewController::OverviewController(QObject *parent)
     , m_appsModel(new AppListModel(this))
     , m_shutdownTimer(new QTimer(this))
     , m_swipeEndTimer(new QTimer(this))
+    , m_panelClicker(new PanelClicker(this))
 {
     m_shutdownTimer->setSingleShot(true);
     connect(m_shutdownTimer, &QTimer::timeout, this, &OverviewController::realDeactivate);
@@ -67,6 +68,15 @@ OverviewController::OverviewController(QObject *parent)
         QStringLiteral("ReloadRequested"),
         this,
         SLOT(reloadConfiguration()));
+
+    // Sent by KDE's settings pages (screen edges, virtual desktops, blur...) after they saved kwinrc
+    QDBusConnection::sessionBus().connect(
+        QString(),
+        QStringLiteral("/KWin"),
+        QStringLiteral("org.kde.KWin"),
+        QStringLiteral("reloadConfig"),
+        this,
+        SLOT(loadSystemSettings()));
 
     QDBusConnection::sessionBus().connect(
         QStringLiteral("org.kde.kglobalaccel"),
@@ -145,22 +155,25 @@ int OverviewController::configuredSwipeAction(int fingers, int dir) const
 
 void OverviewController::loadSystemSettings()
 {
-    auto kdeCfg = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
-    kdeCfg->reparseConfiguration();
-    const KConfigGroup kdeGroup = kdeCfg->group(QStringLiteral("KDE"));
-    const double animFactor = kdeGroup.readEntry(QStringLiteral("AnimationDurationFactor"), 1.0);
-    const int newDuration = (animFactor <= 0.0) ? 0 : qMax(0, qRound(300.0 * animFactor));
-    if (m_animationDuration != newDuration) {
-        m_animationDuration = newDuration;
-        Q_EMIT animationDurationChanged();
-    }
-
     auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
     kwinCfg->reparseConfiguration();
     const KConfigGroup windowsGroup = kwinCfg->group(QStringLiteral("Windows"));
     const KConfigGroup pluginsGroup = kwinCfg->group(QStringLiteral("Plugins"));
     const KConfigGroup blurGroup = kwinCfg->group(QStringLiteral("Effect-blur"));
     KConfigGroup overviewGroup = kwinCfg->group(QString::fromLatin1(PlasmaPlusBrand::kEffectConfigGroup));
+
+    const OverviewConfig::OverviewConfig newCfg = OverviewConfig::loadOverviewConfig(overviewGroup);
+    auto kdeCfg = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
+    kdeCfg->reparseConfiguration();
+    const KConfigGroup kdeGroup = kdeCfg->group(QStringLiteral("KDE"));
+    const double animFactor = kdeGroup.readEntry(QStringLiteral("AnimationDurationFactor"), 1.0);
+    const int newDuration = (newCfg.animationMode == OverviewConfig::AnimationCustom)
+        ? newCfg.animationMs
+        : ((animFactor <= 0.0) ? 0 : qMax(0, qRound(300.0 * animFactor)));
+    if (m_animationDuration != newDuration) {
+        m_animationDuration = newDuration;
+        Q_EMIT animationDurationChanged();
+    }
 
     const bool newWrap = windowsGroup.readEntry(QStringLiteral("RollOverDesktops"), false);
     bool layoutDirty = false;
@@ -183,9 +196,11 @@ void OverviewController::loadSystemSettings()
         kwinCfg->sync();
     }
 
-    const bool blurOn = pluginsGroup.readEntry(QStringLiteral("blurEnabled"), true);
+    const bool customBlur = newCfg.blurMode == OverviewConfig::BlurCustom;
+    const bool blurOn = newCfg.blurMode != OverviewConfig::BlurOff
+        && (customBlur || pluginsGroup.readEntry(QStringLiteral("blurEnabled"), true));
     const int rawStrength = qBound(1, blurGroup.readEntry(QStringLiteral("BlurStrength"), 12), 15);
-    const qreal normalizedBlur = 0.20 + (static_cast<qreal>(rawStrength - 1) / 14.0) * 0.80;
+    const qreal normalizedBlur = customBlur ? newCfg.blurStrengthPct / 100.0 : 0.20 + (static_cast<qreal>(rawStrength - 1) / 14.0) * 0.80;
 
     if (m_blurEnabled != blurOn || !qFuzzyCompare(m_blurStrength, normalizedBlur)) {
         m_blurEnabled = blurOn;
@@ -193,9 +208,20 @@ void OverviewController::loadSystemSettings()
         Q_EMIT blurSettingsChanged();
     }
 
-    const OverviewConfig::OverviewConfig newCfg = OverviewConfig::loadOverviewConfig(overviewGroup);
-    if (m_cfg != newCfg) {
+    if (m_options.isEmpty() || m_cfg != newCfg) {
         m_cfg = newCfg;
+        for (const auto &f : OverviewConfig::kIntFields) {
+            m_options.insert(QString::fromLatin1(f.key), m_cfg.*f.member);
+        }
+        for (const auto &f : OverviewConfig::kEdgeFields) {
+            m_options.insert(QString::fromLatin1(f.key), m_cfg.*f.member);
+        }
+        for (const auto &f : OverviewConfig::kDoubleFields) {
+            m_options.insert(QString::fromLatin1(f.key), m_cfg.*f.member);
+        }
+        for (const auto &f : OverviewConfig::kBoolFields) {
+            m_options.insert(QString::fromLatin1(f.key), m_cfg.*f.member);
+        }
         ++m_gestureConfigRevision;
         Q_EMIT configChanged();
         layoutDirty = true;
@@ -204,12 +230,27 @@ void OverviewController::loadSystemSettings()
         Q_EMIT desktopLayoutChanged();
     }
 
+    QVariantList touchEdges;
+    const QList<int> rawTouchEdges = overviewGroup.readEntry("TouchBorderActivate", QList<int>());
+    for (int edge : rawTouchEdges) {
+        if (edge >= 0 && edge < OverviewConfig::kEdgeCount) {
+            touchEdges.append(edge);
+        }
+    }
+    if (m_touchEdges != touchEdges) {
+        m_touchEdges = touchEdges;
+        Q_EMIT touchEdgesChanged();
+    }
+
+    m_appsModel->setSearchOptions(m_cfg.searchMaxResults, m_cfg.searchHiddenApps);
     m_appsModel->setHideDockedApps(m_cfg.hideDockedAppsInGrid);
     m_appsModel->setMaxItemsPerPage(m_cfg.appGridColumns * m_cfg.appGridRows);
     m_appsModel->setFreePlacement(m_cfg.appGridFreePlacement);
     m_appsModel->setFoldersDisabled(m_cfg.folderMode == OverviewConfig::FoldersDisabled);
 
-    if (auto *hints = QGuiApplication::styleHints()) {
+    if (m_cfg.doubleTapMs > 0) {
+        m_doubleTapThresholdMs = m_cfg.doubleTapMs;
+    } else if (auto *hints = QGuiApplication::styleHints()) {
         m_doubleTapThresholdMs = qBound(240, hints->mouseDoubleClickInterval(), 420);
     }
 }
@@ -1006,6 +1047,8 @@ void OverviewController::activate()
     if (screenLocked()) {
         return;
     }
+    m_panelClickWindow.clear();
+    setFastClose(false);
     resetSwipeTrackers();
     ensureRunning();
     if (!m_overviewActive) {
@@ -1036,7 +1079,7 @@ void OverviewController::deactivate()
     // Defer hiding SceneEffect asynchronously so QuickSceneView is never
     // destroyed synchronously inside a QML TapHandler/MouseArea callback.
     if (m_sceneVisible && !m_shutdownTimer->isActive()) {
-        m_shutdownTimer->start(qMax(16, m_animationDuration + 25));
+        m_shutdownTimer->start(qMax(16, animationDuration() + 25));
     }
 }
 
@@ -1048,8 +1091,67 @@ void OverviewController::forceResetState()
     realDeactivate();
 }
 
+void OverviewController::setFastClose(bool fast)
+{
+    const int before = animationDuration();
+    m_fastClose = fast;
+    if (animationDuration() != before) {
+        Q_EMIT animationDurationChanged();
+    }
+}
+
+void OverviewController::requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock)
+{
+    const int action = isDock ? m_cfg.dockClickAction : m_cfg.panelClickAction;
+    if (!panelWindow || action == OverviewConfig::PanelClickNothing || !m_sceneVisible || !m_overviewActive || screenLocked()) {
+        return;
+    }
+    if (action == OverviewConfig::PanelClickLeave
+        || (button != Qt::LeftButton && !m_cfg.panelForwardOtherButtons)) {
+        deactivate();
+        return;
+    }
+    m_panelClickFromApps = m_appsMode;
+    m_panelClicker->prepare();
+    setFastClose(true);
+    deactivate();
+    // After deactivate(): realDeactivate() picks these up once the scene has closed
+    m_panelClickWindow = panelWindow;
+    m_panelClickPos = globalPos;
+    m_panelClickButton = button;
+}
+
+void OverviewController::movePointer(const QPointF &globalPos)
+{
+    if (!screenLocked()) {
+        m_panelClicker->movePointer(globalPos);
+    }
+}
+
+void OverviewController::sendPanelClick(const QPointF &globalPos, int button, const QPointF &returnPos)
+{
+    if (m_sceneVisible || screenLocked()) {
+        return;
+    }
+    m_panelClickButton = button;
+    m_panelClickSentTimer.start();
+    m_panelClicker->click(globalPos, static_cast<Qt::MouseButton>(button), returnPos);
+}
+
+bool OverviewController::isEchoOfPanelClick(Qt::MouseButton button, bool openedFromApps)
+{
+    // Our own dock widget opens App Grid (left) or Overview (middle). If that view was just closed
+    // by clicking the widget, the repeated click must not open it again.
+    const bool echo = m_panelClickSentTimer.isValid() && m_panelClickSentTimer.elapsed() < 1000
+        && m_panelClickButton == button && m_panelClickFromApps == openedFromApps;
+    m_panelClickSentTimer.invalidate();
+    return echo;
+}
+
 void OverviewController::dismissIfLockedOrLocking()
 {
+    m_panelClickWindow.clear();
+    m_panelClicker->close();
     if (m_sceneVisible || m_overviewActive || m_appsMode || m_swipeTarget != SwipeTarget::None || m_shutdownTimer->isActive()) {
         forceResetState();
     }
@@ -1094,6 +1196,20 @@ void OverviewController::realDeactivate()
         m_sceneVisible = false;
         Q_EMIT sceneVisibleChanged();
     }
+    setFastClose(false);
+
+    if (m_panelClickWindow) {
+        const QPointer<QObject> window = m_panelClickWindow;
+        const QPointF pos = m_panelClickPos;
+        const int button = m_panelClickButton;
+        m_panelClickWindow.clear();
+        // Let KWin finish handing input back to the windows first
+        QTimer::singleShot(0, this, [this, window, pos, button]() {
+            if (window && !m_sceneVisible && !screenLocked()) {
+                Q_EMIT panelClickReady(window, pos, button);
+            }
+        });
+    }
 }
 
 void OverviewController::toggle()
@@ -1113,21 +1229,26 @@ void OverviewController::handleMetaToggle()
     if (screenLocked()) {
         return;
     }
+    const bool opensApps = m_cfg.metaAction == OverviewConfig::MetaOpensAppGrid;
+    if (isEchoOfPanelClick(Qt::MiddleButton, opensApps)) {
+        return;
+    }
     const bool rapidTap = m_metaTapTimer.isValid() && m_metaTapTimer.elapsed() < m_doubleTapThresholdMs;
     m_metaTapTimer.restart();
 
     if (!m_sceneVisible || m_shutdownTimer->isActive() || !m_overviewActive) {
-        m_appsOpenedDirectly = false;
-        if (m_appsMode) {
-            m_appsMode = false;
+        m_appsOpenedDirectly = opensApps;
+        if (m_appsMode != opensApps) {
+            m_appsMode = opensApps;
             Q_EMIT appsModeChanged();
         }
-        setAppsFactor(0.0);
+        setAppsFactor(opensApps ? 1.0 : 0.0);
         activate();
-    } else if (!m_appsMode && m_cfg.doubleTapMetaApps && rapidTap) {
+    } else if (m_appsMode == opensApps && m_cfg.doubleTapMetaApps && rapidTap) {
+        // The second tap goes on to the other view
         m_metaTapTimer.invalidate();
         m_appsOpenedDirectly = false;
-        openAppsMode();
+        toggleAppsMode();
     } else {
         m_metaTapTimer.invalidate();
         deactivate();
@@ -1137,6 +1258,9 @@ void OverviewController::handleMetaToggle()
 void OverviewController::handleAppsShortcut()
 {
     if (screenLocked()) {
+        return;
+    }
+    if (isEchoOfPanelClick(Qt::LeftButton, true)) {
         return;
     }
     m_metaNumberTimer.invalidate();
@@ -1151,6 +1275,27 @@ void OverviewController::handleAppsShortcut()
     } else {
         m_appsOpenedDirectly = false;
         toggleAppsMode();
+    }
+}
+
+void OverviewController::handleScreenEdge(bool appGrid)
+{
+    if (screenLocked()) {
+        return;
+    }
+    const bool open = m_sceneVisible && m_overviewActive;
+    if (open && (m_appsMode || !appGrid)) {
+        deactivate(); // the same edge closes it again
+    } else if (open) {
+        openAppsMode();
+    } else {
+        m_appsOpenedDirectly = appGrid;
+        if (m_appsMode != appGrid) {
+            m_appsMode = appGrid;
+            Q_EMIT appsModeChanged();
+        }
+        setAppsFactor(appGrid ? 1.0 : 0.0);
+        activate();
     }
 }
 

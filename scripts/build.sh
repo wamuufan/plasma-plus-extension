@@ -258,6 +258,7 @@ QML_INC_FLAGS+=(
 
 echo "Running moc for ${QML_PLUGIN_SO}..."
 "${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/applistmodel.h" -o "${BUILD_DIR}/moc_applistmodel.cpp"
+"${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/panelclicker.h" -o "${BUILD_DIR}/moc_panelclicker.cpp"
 "${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/overviewcontroller.h" -o "${BUILD_DIR}/moc_overviewcontroller.cpp"
 "${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/qmlplugin.cpp" -o "${BUILD_DIR}/qmlplugin.moc"
 if [[ ! -s "${BUILD_DIR}/qmlplugin.moc" ]]; then
@@ -270,9 +271,11 @@ g++ -std=c++20 -O2 -fPIC -shared \
     -DQT_NO_DEBUG -DQT_PLUGIN -DQT_NO_VERSION_TAGGING \
     "${QML_INC_FLAGS[@]}" \
     "${SRC_DIR}/applistmodel.cpp" \
+    "${SRC_DIR}/panelclicker.cpp" \
     "${SRC_DIR}/overviewcontroller.cpp" \
     "${SRC_DIR}/qmlplugin.cpp" \
     "${BUILD_DIR}/moc_applistmodel.cpp" \
+    "${BUILD_DIR}/moc_panelclicker.cpp" \
     "${BUILD_DIR}/moc_overviewcontroller.cpp" \
     "${SYS_LIBDIR}/libKF6CoreAddons.so.6" \
     "${SYS_LIBDIR}/libKF6ConfigCore.so.6" \

@@ -246,6 +246,8 @@ if [[ -z "${QT_INC_BASE}" || ! -d "${QT_INC_BASE}" ]]; then
 fi
 
 cat > "${DRIVER_CPP}" << 'EOF'
+#include "overviewconfig.h"
+
 #include <KCModule>
 #include <KPluginFactory>
 #include <KPluginMetaData>
@@ -472,6 +474,38 @@ static int runKcmAction(int argc, char **argv, const QString &soPath, bool apply
     const QString btnName = applyMode
         ? QStringLiteral("applyQuickSetupButton")
         : QStringLiteral("restoreStockDefaultsButton");
+    // The settings page must offer every option of the schema, exactly once
+    QStringList shown;
+    const auto widgets = kcm->widget()->findChildren<QWidget *>();
+    for (const QWidget *widget : widgets) {
+        if (widget->property("optionKeys").isValid()) {
+            shown = widget->property("optionKeys").toStringList();
+        }
+    }
+    QStringList expected;
+    for (const auto &f : OverviewConfig::kIntFields) {
+        expected.append(QString::fromLatin1(f.key));
+    }
+    for (const auto &f : OverviewConfig::kEdgeFields) {
+        expected.append(QString::fromLatin1(f.key));
+    }
+    for (const auto &f : OverviewConfig::kDoubleFields) {
+        expected.append(QString::fromLatin1(f.key));
+    }
+    for (const auto &f : OverviewConfig::kBoolFields) {
+        expected.append(QString::fromLatin1(f.key));
+    }
+    shown.sort();
+    expected.sort();
+    if (shown != expected) {
+        for (const QString &key : std::as_const(expected)) {
+            if (shown.count(key) != 1) {
+                std::cerr << "Error: option " << key.toStdString() << " appears " << shown.count(key) << " times in the settings page.\n";
+            }
+        }
+        return 1;
+    }
+
     auto *btn = kcm->widget()->findChild<QPushButton *>(btnName);
     if (!btn) {
         std::cerr << "Error: Button not found: " << btnName.toStdString() << "\n";
@@ -485,7 +519,7 @@ static int runKcmAction(int argc, char **argv, const QString &soPath, bool apply
         std::cerr << "Error: Label not found: integrationStatusLabel\n";
         return 1;
     }
-    const QString status = lbl->text();
+    const QString status = lbl->property("status").toString();
     std::cout << "KCM status (" << (applyMode ? "apply" : "restore") << "): "
               << status.toStdString() << "\n";
 
@@ -822,6 +856,9 @@ int main(int argc, char **argv)
 EOF
 
 DRIVER_INC=(
+    -I"$(cd "$(dirname "${BASH_SOURCE[0]}")/../src" && pwd)"
+    -I"${INC_PREFIX}/usr/include/KF6/KConfig"
+    -I"${INC_PREFIX}/usr/include/KF6/KConfigCore"
     -I"${QT_INC_BASE}"
     -I"${QT_INC_BASE}/QtCore"
     -I"${QT_INC_BASE}/QtGui"
@@ -844,6 +881,7 @@ if [[ -e "${SYS_LIBDIR}/libKF6KCMUtilsCore.so.6" ]]; then
     DRIVER_LIBS+=("${SYS_LIBDIR}/libKF6KCMUtilsCore.so.6")
 fi
 DRIVER_LIBS+=(
+    "${SYS_LIBDIR}/libKF6ConfigCore.so.6"
     "${SYS_LIBDIR}/libKF6CoreAddons.so.6"
     "${SYS_LIBDIR}/libQt6DBus.so.6"
     "${SYS_LIBDIR}/libQt6Widgets.so.6"

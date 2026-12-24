@@ -2,11 +2,15 @@
 
 #include "applistmodel.h"
 #include "overviewconfig.h"
+#include "panelclicker.h"
 
 #include <QElapsedTimer>
 #include <QObject>
 #include <QPoint>
+#include <QPointF>
+#include <QPointer>
 #include <QTimer>
+#include <QVariantMap>
 
 #include <array>
 
@@ -53,7 +57,12 @@ class OverviewController : public QObject
     Q_PROPERTY(int windowHeapPadding READ windowHeapPadding NOTIFY configChanged)
     Q_PROPERTY(int backdropClickAction READ backdropClickAction NOTIFY configChanged)
     Q_PROPERTY(int systemPanelsMode READ systemPanelsMode NOTIFY configChanged)
-    Q_PROPERTY(bool closeOnDockClick READ closeOnDockClick NOTIFY configChanged)
+    // Every option from the schema by kwinrc key, e.g. options.DesktopGap. New options need no property.
+    Q_PROPERTY(QVariantMap options READ options NOTIFY configChanged)
+    // Edges chosen on KDE's Touchscreen page (swiping in from there opens the overview)
+    Q_PROPERTY(QVariantList touchEdges READ touchEdges NOTIFY touchEdgesChanged)
+    // App Grid page of the last visit; only kept for this session
+    Q_PROPERTY(int lastAppGridPage MEMBER m_lastAppGridPage)
     Q_PROPERTY(bool closeOnAppGridClick READ closeOnAppGridClick NOTIFY configChanged)
     Q_PROPERTY(bool closeOnMetaNumber READ closeOnMetaNumber NOTIFY configChanged)
     Q_PROPERTY(int appGridColumns READ appGridColumns NOTIFY configChanged)
@@ -102,7 +111,7 @@ public:
     ~OverviewController() override;
 
     bool sceneVisible() const { return m_sceneVisible; }
-    int animationDuration() const { return m_animationDuration; }
+    int animationDuration() const { return m_fastClose ? qMin(m_animationDuration, m_cfg.panelClickCloseMs) : m_animationDuration; }
     bool blurEnabled() const { return m_blurEnabled; }
     qreal blurStrength() const { return m_blurStrength; }
     qreal partialActivationFactor() const { return m_overviewFactor; }
@@ -145,7 +154,8 @@ public:
     int windowHeapPadding() const { return m_cfg.windowHeapPadding; }
     int backdropClickAction() const { return m_cfg.backdropClickAction; }
     int systemPanelsMode() const { return m_cfg.systemPanelsMode; }
-    bool closeOnDockClick() const { return m_cfg.closeOnDockClick; }
+    QVariantMap options() const { return m_options; }
+    QVariantList touchEdges() const { return m_touchEdges; }
     bool closeOnAppGridClick() const { return m_cfg.closeOnAppGridClick; }
     bool closeOnMetaNumber() const { return m_cfg.closeOnMetaNumber; }
     int appGridColumns() const { return m_cfg.appGridColumns; }
@@ -202,11 +212,17 @@ public:
     // Shortcuts, keyboard helpers & task activation
     Q_INVOKABLE void handleMetaToggle();
     Q_INVOKABLE void handleAppsShortcut();
+    Q_INVOKABLE void handleScreenEdge(bool appGrid);
     Q_INVOKABLE bool handleEscapeKey();
     Q_INVOKABLE bool handleMetaNumberKey(int number);
     Q_INVOKABLE void notifyNormalWindowActivated();
     Q_INVOKABLE bool consumeMetaOrDockMinimizeTrigger();
     Q_INVOKABLE bool onWorkspaceWindowActivated(bool isMinimized);
+
+    // Panel clicks: close the scene, then repeat the click on the real panel
+    Q_INVOKABLE void requestPanelClick(QObject *panelWindow, const QPointF &globalPos, int button, bool isDock);
+    Q_INVOKABLE void movePointer(const QPointF &globalPos);
+    Q_INVOKABLE void sendPanelClick(const QPointF &globalPos, int button, const QPointF &returnPos);
 
     // 8-slot touchpad swipe engine
     Q_INVOKABLE int configuredSwipeAction(int fingers, int dir) const;
@@ -228,6 +244,7 @@ Q_SIGNALS:
     void appsModeChanged();
     void searchTextChanged();
     void configChanged();
+    void touchEdgesChanged();
     void desktopLayoutChanged();
     void folderOpenChanged();
     void desktopGestureChanged();
@@ -236,9 +253,12 @@ Q_SIGNALS:
     void hostCurrentDesktopIndexChanged();
     void screenLockedChanged();
     void requestSwitchDesktopIndex(int targetIndex);
+    // The scene is gone and the panel can receive input again
+    void panelClickReady(QObject *panelWindow, const QPointF &globalPos, int button);
 
 public Q_SLOTS:
     void reloadConfiguration();
+    void loadSystemSettings();
 
 private Q_SLOTS:
     void handlePlasmaGlobalShortcutPressed(const QString &componentUnique, const QString &shortcutUnique, qlonglong timestamp);
@@ -257,13 +277,14 @@ private:
         PrevDesktop,
     };
 
-    void loadSystemSettings();
     SwipeTarget resolveSwipeTarget(OverviewConfig::SwipeAction action, bool *openedAppsDirectly = nullptr) const;
     int currentDesktopIndex() const;
     int adjacentDesktopIndex(int baseIdx, int delta) const;
     bool hasAdjacentDesktop(int delta) const;
     void setDesktopByIndex(int targetIdx);
     void ensureRunning();
+    void setFastClose(bool fast);
+    bool isEchoOfPanelClick(Qt::MouseButton button, bool openedFromApps);
     void realDeactivate();
     void setOverviewFactor(qreal factor);
     void setGestureFlags(bool overviewGesturing, bool appsGesturing);
@@ -285,7 +306,18 @@ private:
     QElapsedTimer m_desktopTransitionTimer;
     QElapsedTimer m_metaNumberTimer;
 
+    PanelClicker *m_panelClicker = nullptr;
+    QPointer<QObject> m_panelClickWindow;
+    QPointF m_panelClickPos;
+    int m_panelClickButton = Qt::NoButton;
+    bool m_panelClickFromApps = false;
+    QElapsedTimer m_panelClickSentTimer;
+    bool m_fastClose = false;
+
     OverviewConfig::OverviewConfig m_cfg;
+    QVariantMap m_options;
+    QVariantList m_touchEdges;
+    int m_lastAppGridPage = 0;
 
     int m_animationDuration = 300;
     int m_doubleTapThresholdMs = 340;

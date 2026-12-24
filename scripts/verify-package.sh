@@ -244,6 +244,7 @@ singleton SceneView 1.0 SceneView.qml
 SceneEffect 1.0 SceneEffect.qml
 ShortcutHandler 1.0 ShortcutHandler.qml
 SwipeGestureHandler 1.0 SwipeGestureHandler.qml
+ScreenEdgeHandler 1.0 ScreenEdgeHandler.qml
 WindowModel 1.0 WindowModel.qml
 VirtualDesktopModel 1.0 VirtualDesktopModel.qml
 WindowFilterModel 1.0 WindowFilterModel.qml
@@ -314,6 +315,20 @@ QtObject {
     property real progress: 0.0
     signal activated()
     signal cancelled()
+}
+EOF
+
+cat > "${QML_STUBS_DIR}/org/kde/kwin/ScreenEdgeHandler.qml" << 'EOF'
+import QtQuick
+QtObject {
+    enum Mode {
+        Pointer = 0,
+        Touch = 1
+    }
+    property int edge: 9
+    property int mode: 0
+    property bool enabled: true
+    signal activated()
 }
 EOF
 

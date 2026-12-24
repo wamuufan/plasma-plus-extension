@@ -29,6 +29,9 @@
 
 ## Settings UI & Quick Setup
 
+- **Screen edges:** `X-KWin-Border-Activate` in `src/metadata.json` lists the effect on KDE's Screen Edges and Touchscreen pages. KDE only stores the choice (`BorderActivate` / `TouchBorderActivate` in `[Effect-plasmaplus]`, integer lists in `ElectricBorder` order) and emits `/KWin org.kde.KWin.reloadConfig`; the controller reads it and `qml/main.qml` registers `KWinComponents.ScreenEdgeHandler`s. App Grid edges are ours (`AppGridBorderActivate`). The eight pointer edges are in `kEdgeFields`.
+- **One schema:** `src/overviewconfig.h` lists every option once (`kIntFields`, `kDoubleFields`, `kBoolFields`) with its key and range. To add an option: add the struct member and its table entry, add a row in `overviewsettingswidget.cpp`, and read it in QML as `container.opt.<Key>`. `verify-kwin-runtime.sh` fails if an option has no row in the settings page.
+
 - **System Settings KCM:** `kcm_plasmaplus.so` (`~/.local/lib64/qt6/plugins/plasma/kcms/systemsettings_qwidgets/`) embeds `OverviewSettingsWidget`, reads/writes `kwinrc` group `[Effect-plasmaplus]` via `src/overviewconfig.h`, emits session D-Bus signal `/PlasmaPlus` `org.plasmaplus.Config.ReloadRequested` (reloading `OverviewController` live), and calls `org.kde.KWin` `/Effects` `reconfigureEffect("plasmaplus")`.
 - **Desktop Effects Gear Redirector:** `kwin_plasmaplus_config.so` (`~/.local/lib64/qt6/plugins/kwin/effects/configs/`, referenced via `X-KDE-ConfigModule` in `src/metadata.json`) launches `systemsettings kcm_plasmaplus` on first show / button click and closes its hosting `QDialog` if embedded in one.
 - **One-Click Backup & Restore:** Quick Setup backs up `kwinrc` and `kglobalshortcutsrc` to `~/.local/share/plasma-plus-extension/backup/` before enabling `plasmaplus` and binding `Meta` / `Meta+A`. Restore and `uninstall.sh` read only our own keys from that snapshot and never copy whole files back. A used snapshot is renamed to `*.restored`.
@@ -57,6 +60,7 @@ The build outputs `plasma-plus-extension-linux-x86_64.tar.gz` and `plasma-plus-e
 
 ## Resolved Architecture Notes
 
-- **Real System Dock in Overview:** Shown with `WindowFilterModel.Dock` + `WindowThumbnail`, including Dodge Windows / Auto-Hide panels. Clicks cannot be forwarded to `plasmashell` while a `SceneEffect` is active (KWin limitation), so a dock click only leaves Overview.
+- **Real System Dock in Overview:** Shown with `WindowFilterModel.Dock` + `WindowThumbnail`, including Dodge Windows / Auto-Hide panels. `plasmashell` gets no input while a `SceneEffect` is active (KWin limitation).
+- **Panel Clicks:** `SystemPanels.qml` -> `OverviewController::requestPanelClick()` closes the scene with a short animation and connects to KWin's own EIS interface (`/org/kde/KWin/EIS/RemoteDesktop`) meanwhile. When the scene is gone, `main.qml` reveals an auto-hidden panel, checks with `Workspace.windowAt()` that the panel really is the topmost window at that point, and `PanelClicker` sends the click. `libei.so.1` is loaded at run time and the connection is closed right after the click.
 - **1D / 2D Virtual Desktop Grid Sync:** Resolved with full multi-row (`Rows > 1`) KWin virtual desktop synchronization and live adjacent workspace side peeks.
 - **App Grid Touchpad Scroll & Layout Persistence:** Resolved with horizontal/vertical axis handling, app folders, and persistent JSON layout storage under `~/.local/share/plasma-plus-extension/appgrid-layout.json`.

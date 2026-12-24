@@ -137,7 +137,7 @@ Rectangle {
 
                     Text {
                         Layout.fillWidth: true
-                        visible: text.length > 0
+                        visible: text.length > 0 && container.opt.SearchShowDescriptions
                         text: resRow.comment
                         font: Kirigami.Theme.smallFont
                         color: container.sysSubText

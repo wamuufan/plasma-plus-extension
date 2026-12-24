@@ -15,14 +15,16 @@ A native, rootless KWin `SceneEffect` (`declarativescript`) powered by a pure Qt
   - Drag windows onto side peeks or any workspace strip thumbnail, with smooth carousel transitions on desktop switch.
 - **Real System Dock & Top Bar:**
   - Displays the real Plasma top bar and dock in Overview (even with Dodge Windows / Auto-Hide enabled).
-  - They are live previews: KWin does not deliver clicks to Plasma panels while a `SceneEffect` is open. Clicking the dock leaves Overview (configurable), and `Meta+1..9` activates dock apps directly.
+  - Click any panel component (left, middle or right button): Overview closes and the click is repeated on the real panel, so launchers, tray icons and menus open normally. Auto-hidden panels are revealed first. Needs KWin's EIS support and `libei`, both standard on current distributions; without them a click only leaves Overview.
 - **Multi-Monitor & Fractional Scaling Support:**
   - Properly aligns primary/secondary displays and fractional scale factors without coordinate drift.
 - **Bilingual Locale-Aware Search & App Folders:**
   - Search across localized and English desktop entry names, group apps into custom folders, and persist custom App Grid layouts under `~/.local/share/plasma-plus-extension/`.
-- **Full System Settings KCM (`plasmaplus-settings`):**
-  - Customize layout dimensions, gesture behavior, and overview options under **System Settings → Window Management → Plasma Plus**.
-  - **One-Click Quick Setup & Backup/Restore:** Apply recommended KWin/shortcut settings with an automatic snapshot, and undo them anytime. Restoring only touches the settings Plasma Plus changed.
+- **Everything Adjustable (`plasmaplus-settings`):**
+  - Over 80 options under **System Settings → Window Management → Plasma Plus**: windows, virtual desktops, App Grid, folders, search, panels, keyboard, touchpad and appearance.
+  - Search across all options, per-option reset, and rarely needed options tucked behind **Show advanced options**.
+  - **Set Up Automatically** applies recommended KWin and shortcut settings; **Turn Off and Undo Setup** reverts exactly those and nothing else.
+- **Screen Edges and Hot Corners:** Choose "Plasma Plus" for any corner or edge on KDE's own Screen Edges page, or pick Overview or App Grid per corner in the Plasma Plus settings. The same corner closes it again.
 - **3- & 4-Finger Touchpad Gesture Engine:** Configurable 8-slot touchpad swipe actions (`Desktop ↔ Overview ↔ App Grid`, desktop switching) via `KWinComponents.SwipeGestureHandler` with anti-overshoot cooldown.
 - **Companion Dock Widget (`org.plasmaplus.apps`):** Crisp vector 3×3 App Grid launcher widget for the Plasma panel/dock.
 
@@ -56,6 +58,7 @@ plasma-extension/
 │   ├── metadata.json                 # KWin declarativescript effect metadata
 │   ├── overviewconfig.h              # Shared [Effect-plasmaplus] config schema
 │   ├── overviewcontroller.h/.cpp     # QML-exposed state & gesture controller
+│   ├── panelclicker.h/.cpp           # Repeats panel clicks through KWin's EIS input interface
 │   ├── applistmodel.h/.cpp           # Locale-aware application & folder model
 │   ├── qmlplugin.cpp                 # QQmlExtensionPlugin (org.plasmaplus.private 1.0)
 │   └── kcm/

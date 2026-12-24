@@ -1,7 +1,9 @@
 // Unit tests for the App Grid model. Run with: ./scripts/build.sh --with-tests
 #include "applistmodel.h"
 #include "brand.h"
+#include "overviewconfig.h"
 
+#include <KConfig>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -198,6 +200,63 @@ int main(int argc, char **argv)
         writeFile(rc, "[x]\nlaunchers=applications:A.desktop\n");
         waitFor([&] { return !grid(model).contains(QLatin1Char('A')); });
         check(QStringLiteral("pinning an app to the dock hides it without a rescan"), grid(model), QStringLiteral("- B"));
+    }
+
+    {
+        reset();
+        for (const char *name : {"Alpha", "Alarm", "Alto", "Beta"}) {
+            addApp(QLatin1String(name));
+        }
+        AppListModel model;
+        model.reload();
+        model.setFilterText(QStringLiteral("al"));
+        check(QStringLiteral("search finds all matches"), QString::number(model.rowCount()), QStringLiteral("3"));
+        model.setSearchOptions(2, true);
+        check(QStringLiteral("search honours the result limit"), QString::number(model.rowCount()), QStringLiteral("2"));
+        model.setFilterText(QString());
+        check(QStringLiteral("the limit does not touch the unfiltered list"), QString::number(model.rowCount()), QStringLiteral("4"));
+    }
+    {
+        using namespace OverviewConfig;
+        KConfig file(home.path() + QStringLiteral("/options"), KConfig::SimpleConfig);
+        KConfigGroup group(&file, QStringLiteral("Effect"));
+        const ::OverviewConfig::OverviewConfig defaults;
+        check(QStringLiteral("defaults are inside their ranges"), clampOverviewConfig(defaults) == defaults ? QStringLiteral("yes") : QStringLiteral("no"), QStringLiteral("yes"));
+
+        // Give every option a value that differs from its default, save, and load it back
+        ::OverviewConfig::OverviewConfig changed;
+        for (const auto &f : kIntFields) {
+            changed.*f.member = (changed.*f.member == f.max) ? f.min : f.max;
+        }
+        for (const auto &f : kEdgeFields) {
+            changed.*f.member = EdgeAppGrid;
+        }
+        changed.edgeTopLeft = EdgeOverview;
+        for (const auto &f : kDoubleFields) {
+            changed.*f.member = f.max;
+        }
+        for (const auto &f : kBoolFields) {
+            changed.*f.member = !(changed.*f.member);
+        }
+        saveOverviewConfig(group, changed);
+        check(QStringLiteral("every option survives saving"), loadOverviewConfig(group) == changed ? QStringLiteral("yes") : QStringLiteral("no"), QStringLiteral("yes"));
+
+        KConfigGroup old(&file, QStringLiteral("Old"));
+        old.writeEntry("CloseOnDockClick", false);
+        old.writeEntry("WorkspaceOrientation", 1);
+        const auto migrated = loadOverviewConfig(old);
+        check(QStringLiteral("settings of earlier versions are taken over"),
+              QStringLiteral("%1 %2 %3").arg(migrated.dockClickAction).arg(migrated.panelClickAction).arg(migrated.workspaceLayoutMode),
+              QStringLiteral("2 2 2"));
+        // What KDE's Screen Edges page writes: top left (7) and right (2), 9 = none
+        KConfigGroup kde(&file, QStringLiteral("Kde"));
+        kde.writeEntry("BorderActivate", QList<int>{7, 2, 9});
+        const auto edges = loadOverviewConfig(kde);
+        check(QStringLiteral("choices on KDE's Screen Edges page are read"),
+              QStringLiteral("%1 %2 %3").arg(edges.edgeTopLeft).arg(edges.edgeRight).arg(edges.edgeTop), QStringLiteral("1 1 0"));
+        KConfigGroup wild(&file, QStringLiteral("Wild"));
+        wild.writeEntry("AppGridColumns", 9999);
+        check(QStringLiteral("values out of range are limited"), QString::number(loadOverviewConfig(wild).appGridColumns), QStringLiteral("10"));
     }
 
     std::printf("%s\n", failures == 0 ? "All unit tests passed." : "Unit tests FAILED.");

@@ -1,7 +1,11 @@
 #pragma once
 
 #include <KConfigGroup>
+#include <QList>
 #include <QtGlobal>
+
+#include <algorithm>
+#include <iterator>
 
 namespace OverviewConfig
 {
@@ -96,6 +100,34 @@ enum SystemPanelsMode {
     NoPanels = 3,
 };
 
+enum PanelClickAction {
+    PanelClickOpen = 0, // leave the overview and open what was clicked
+    PanelClickLeave = 1,
+    PanelClickNothing = 2,
+};
+
+enum MetaAction {
+    MetaOpensOverview = 0,
+    MetaOpensAppGrid = 1,
+};
+
+enum AnimationMode {
+    AnimationFollowSystem = 0,
+    AnimationCustom = 1,
+};
+
+enum BlurMode {
+    BlurFollowKWin = 0,
+    BlurCustom = 1,
+    BlurOff = 2,
+};
+
+enum EdgeAction {
+    EdgeNothing = 0,
+    EdgeOverview = 1,
+    EdgeAppGrid = 2,
+};
+
 struct OverviewConfig {
     int swipe3Up = StageAdvance;
     int swipe3Down = StageRetreat;
@@ -113,7 +145,6 @@ struct OverviewConfig {
     double swipeVelocityThreshold = 0.45;
     int swipeCooldownMs = 150;
 
-    int workspaceOrientation = Horizontal;
     int workspaceLayoutMode = FollowSystemDesktopGrid;
     bool showWorkspaceStrip = true;
     int workspaceStripPosition = StripPosAuto;
@@ -124,24 +155,38 @@ struct OverviewConfig {
 
     bool showAdjacentPeeks = true;
     int adjacentPeekSizePct = 8;
+    int adjacentPeekOpacityPct = 72;
+    int desktopGap = 16;
     bool overviewWheelSwitchDesktop = true;
     bool invertOverviewWheel = false;
 
     int searchBarPosition = SearchPosTop;
     int searchBarAlignment = AlignCenter;
     int searchBarWidthPct = 42;
+    bool typeToSearch = true;
+    bool searchShowDescriptions = true;
+    bool searchHiddenApps = true;
+    int searchMaxResults = 0; // 0 = no limit
 
     bool showWindowTitles = true;
     bool showWindowCloseButtons = true;
     bool showStageFrame = true;
+    bool showMinimizedWindows = true;
     int windowHeapPadding = 12;
+    int dragWindowScalePct = 42;
+    int dragWindowOpacityPct = 72;
     int backdropClickAction = BackdropExitToDesktop;
 
     int systemPanelsMode = TopAndDock;
-    bool closeOnDockClick = true;
+    int dockClickAction = PanelClickOpen;
+    int panelClickAction = PanelClickOpen; // top and side panels
+    bool panelForwardOtherButtons = true;
+    int panelClickCloseMs = 160;
     bool closeOnAppGridClick = true;
     bool closeOnMetaNumber = true;
     bool doubleTapMetaApps = true;
+    int metaAction = MetaOpensOverview;
+    int doubleTapMs = 0; // 0 = system double-click interval
 
     int appGridColumns = 6;
     int appGridRows = 4;
@@ -153,6 +198,11 @@ struct OverviewConfig {
     int appGridHeightPct = 86;
     int appGridIconScalePct = 100;
     bool showAppLabels = true;
+    int appLabelLines = 2;
+    int appLabelScalePct = 100;
+    bool invertAppGridWheel = false;
+    bool appGridRememberPage = false;
+    int dragPageDelayMs = 420;
     int pageDotsPosition = DotsPosAuto;
     bool hideDockedAppsInGrid = true;
     bool appGridFreePlacement = true;
@@ -163,278 +213,253 @@ struct OverviewConfig {
     int folderColumns = 3;
     int folderRows = 3;
     int folderViewMode = FolderPaginated;
+    int folderIconScalePct = 100;
+    int folderDimPct = 36;
 
-    bool operator==(const OverviewConfig &other) const
-    {
-        return swipe3Up == other.swipe3Up
-            && swipe3Down == other.swipe3Down
-            && swipe3Left == other.swipe3Left
-            && swipe3Right == other.swipe3Right
-            && swipe4Up == other.swipe4Up
-            && swipe4Down == other.swipe4Down
-            && swipe4Left == other.swipe4Left
-            && swipe4Right == other.swipe4Right
-            && qFuzzyCompare(1.0 + swipeGain, 1.0 + other.swipeGain)
-            && qFuzzyCompare(1.0 + swipeDeadzone, 1.0 + other.swipeDeadzone)
-            && qFuzzyCompare(1.0 + swipeCommitThreshold, 1.0 + other.swipeCommitThreshold)
-            && qFuzzyCompare(1.0 + swipeVelocityThreshold, 1.0 + other.swipeVelocityThreshold)
-            && swipeCooldownMs == other.swipeCooldownMs
-            && workspaceOrientation == other.workspaceOrientation
-            && workspaceLayoutMode == other.workspaceLayoutMode
-            && showWorkspaceStrip == other.showWorkspaceStrip
-            && workspaceStripPosition == other.workspaceStripPosition
-            && workspaceStripAlignment == other.workspaceStripAlignment
-            && workspaceStripScalePct == other.workspaceStripScalePct
-            && showWorkspaceLabels == other.showWorkspaceLabels
-            && showWorkspaceStripInApps == other.showWorkspaceStripInApps
-            && showAdjacentPeeks == other.showAdjacentPeeks
-            && adjacentPeekSizePct == other.adjacentPeekSizePct
-            && overviewWheelSwitchDesktop == other.overviewWheelSwitchDesktop
-            && invertOverviewWheel == other.invertOverviewWheel
-            && searchBarPosition == other.searchBarPosition
-            && searchBarAlignment == other.searchBarAlignment
-            && searchBarWidthPct == other.searchBarWidthPct
-            && showWindowTitles == other.showWindowTitles
-            && showWindowCloseButtons == other.showWindowCloseButtons
-            && showStageFrame == other.showStageFrame
-            && windowHeapPadding == other.windowHeapPadding
-            && backdropClickAction == other.backdropClickAction
-            && systemPanelsMode == other.systemPanelsMode
-            && closeOnDockClick == other.closeOnDockClick
-            && closeOnAppGridClick == other.closeOnAppGridClick
-            && closeOnMetaNumber == other.closeOnMetaNumber
-            && doubleTapMetaApps == other.doubleTapMetaApps
-            && appGridColumns == other.appGridColumns
-            && appGridRows == other.appGridRows
-            && appGridOrientation == other.appGridOrientation
-            && appGridScrollAxis == other.appGridScrollAxis
-            && appGridHAlignment == other.appGridHAlignment
-            && appGridVAlignment == other.appGridVAlignment
-            && appGridWidthPct == other.appGridWidthPct
-            && appGridHeightPct == other.appGridHeightPct
-            && appGridIconScalePct == other.appGridIconScalePct
-            && showAppLabels == other.showAppLabels
-            && pageDotsPosition == other.pageDotsPosition
-            && hideDockedAppsInGrid == other.hideDockedAppsInGrid
-            && appGridFreePlacement == other.appGridFreePlacement
-            && showSortPageContextMenu == other.showSortPageContextMenu
-            && folderMode == other.folderMode
-            && folderPopupPosition == other.folderPopupPosition
-            && folderColumns == other.folderColumns
-            && folderRows == other.folderRows
-            && folderViewMode == other.folderViewMode;
-    }
+    int edgeTop = EdgeNothing;
+    int edgeTopRight = EdgeNothing;
+    int edgeRight = EdgeNothing;
+    int edgeBottomRight = EdgeNothing;
+    int edgeBottom = EdgeNothing;
+    int edgeBottomLeft = EdgeNothing;
+    int edgeLeft = EdgeNothing;
+    int edgeTopLeft = EdgeNothing;
 
-    bool operator!=(const OverviewConfig &other) const
-    {
-        return !(*this == other);
-    }
+    int animationMode = AnimationFollowSystem;
+    int animationMs = 300;
+    int blurMode = BlurFollowKWin;
+    int blurStrengthPct = 85;
+    int backgroundTintPct = 100;
+    int surfaceOpacityPct = 100;
+    int cornerRadiusPct = 100;
+
+    bool operator==(const OverviewConfig &other) const;
+    bool operator!=(const OverviewConfig &other) const { return !(*this == other); }
 };
 
-inline int clampSwipeAction(int action)
+// The schema: every option exactly once, with its kwinrc key and allowed range. Loading, saving,
+// clamping, comparing, the QML "options" map and the settings page all work from these tables.
+struct IntField {
+    const char *key;
+    int OverviewConfig::*member;
+    int min;
+    int max;
+};
+struct DoubleField {
+    const char *key;
+    double OverviewConfig::*member;
+    double min;
+    double max;
+};
+struct BoolField {
+    const char *key;
+    bool OverviewConfig::*member;
+};
+
+inline constexpr IntField kIntFields[] = {
+    {"Swipe3Up", &OverviewConfig::swipe3Up, 0, 10},
+    {"Swipe3Down", &OverviewConfig::swipe3Down, 0, 10},
+    {"Swipe3Left", &OverviewConfig::swipe3Left, 0, 10},
+    {"Swipe3Right", &OverviewConfig::swipe3Right, 0, 10},
+    {"Swipe4Up", &OverviewConfig::swipe4Up, 0, 10},
+    {"Swipe4Down", &OverviewConfig::swipe4Down, 0, 10},
+    {"Swipe4Left", &OverviewConfig::swipe4Left, 0, 10},
+    {"Swipe4Right", &OverviewConfig::swipe4Right, 0, 10},
+    {"SwipeCooldownMs", &OverviewConfig::swipeCooldownMs, 0, 500},
+    {"WorkspaceLayoutMode", &OverviewConfig::workspaceLayoutMode, 0, 2},
+    {"WorkspaceStripPosition", &OverviewConfig::workspaceStripPosition, 0, 4},
+    {"WorkspaceStripAlignment", &OverviewConfig::workspaceStripAlignment, 0, 2},
+    {"WorkspaceStripScalePct", &OverviewConfig::workspaceStripScalePct, 60, 150},
+    {"AdjacentPeekSizePct", &OverviewConfig::adjacentPeekSizePct, 3, 18},
+    {"AdjacentPeekOpacityPct", &OverviewConfig::adjacentPeekOpacityPct, 20, 100},
+    {"DesktopGap", &OverviewConfig::desktopGap, 0, 80},
+    {"SearchBarPosition", &OverviewConfig::searchBarPosition, 0, 3},
+    {"SearchBarAlignment", &OverviewConfig::searchBarAlignment, 0, 2},
+    {"SearchBarWidthPct", &OverviewConfig::searchBarWidthPct, 25, 80},
+    {"SearchMaxResults", &OverviewConfig::searchMaxResults, 0, 50},
+    {"WindowHeapPadding", &OverviewConfig::windowHeapPadding, 4, 36},
+    {"DragWindowScalePct", &OverviewConfig::dragWindowScalePct, 20, 100},
+    {"DragWindowOpacityPct", &OverviewConfig::dragWindowOpacityPct, 30, 100},
+    {"BackdropClickAction", &OverviewConfig::backdropClickAction, 0, 2},
+    {"SystemPanelsMode", &OverviewConfig::systemPanelsMode, 0, 3},
+    {"DockClickAction", &OverviewConfig::dockClickAction, 0, 2},
+    {"PanelClickAction", &OverviewConfig::panelClickAction, 0, 2},
+    {"PanelClickCloseMs", &OverviewConfig::panelClickCloseMs, 0, 500},
+    {"MetaAction", &OverviewConfig::metaAction, 0, 1},
+    {"DoubleTapMs", &OverviewConfig::doubleTapMs, 0, 600},
+    {"AppGridColumns", &OverviewConfig::appGridColumns, 4, 10},
+    {"AppGridRows", &OverviewConfig::appGridRows, 3, 8},
+    {"AppGridOrientation", &OverviewConfig::appGridOrientation, 0, 1},
+    {"AppGridScrollAxis", &OverviewConfig::appGridScrollAxis, 0, 2},
+    {"AppGridHAlignment", &OverviewConfig::appGridHAlignment, 0, 2},
+    {"AppGridVAlignment", &OverviewConfig::appGridVAlignment, 0, 2},
+    {"AppGridWidthPct", &OverviewConfig::appGridWidthPct, 50, 100},
+    {"AppGridHeightPct", &OverviewConfig::appGridHeightPct, 50, 100},
+    {"AppGridIconScalePct", &OverviewConfig::appGridIconScalePct, 65, 140},
+    {"AppLabelLines", &OverviewConfig::appLabelLines, 1, 3},
+    {"AppLabelScalePct", &OverviewConfig::appLabelScalePct, 80, 150},
+    {"DragPageDelayMs", &OverviewConfig::dragPageDelayMs, 150, 1200},
+    {"PageDotsPosition", &OverviewConfig::pageDotsPosition, 0, 5},
+    {"FolderMode", &OverviewConfig::folderMode, 0, 2},
+    {"FolderPopupPosition", &OverviewConfig::folderPopupPosition, 0, 1},
+    {"FolderColumns", &OverviewConfig::folderColumns, 2, 6},
+    {"FolderRows", &OverviewConfig::folderRows, 2, 6},
+    {"FolderViewMode", &OverviewConfig::folderViewMode, 0, 1},
+    {"FolderIconScalePct", &OverviewConfig::folderIconScalePct, 65, 140},
+    {"FolderDimPct", &OverviewConfig::folderDimPct, 0, 90},
+    {"AnimationMode", &OverviewConfig::animationMode, 0, 1},
+    {"AnimationMs", &OverviewConfig::animationMs, 0, 1000},
+    {"BlurMode", &OverviewConfig::blurMode, 0, 2},
+    {"BlurStrengthPct", &OverviewConfig::blurStrengthPct, 5, 100},
+    {"BackgroundTintPct", &OverviewConfig::backgroundTintPct, 0, 250},
+    {"SurfaceOpacityPct", &OverviewConfig::surfaceOpacityPct, 40, 150},
+    {"CornerRadiusPct", &OverviewConfig::cornerRadiusPct, 0, 250},
+};
+
+inline constexpr DoubleField kDoubleFields[] = {
+    {"SwipeGain", &OverviewConfig::swipeGain, 0.85, 2.50},
+    {"SwipeDeadzone", &OverviewConfig::swipeDeadzone, 0.00, 0.08},
+    {"SwipeCommitThreshold", &OverviewConfig::swipeCommitThreshold, 0.10, 0.45},
+    {"SwipeVelocityThreshold", &OverviewConfig::swipeVelocityThreshold, 0.25, 2.50},
+};
+
+inline constexpr BoolField kBoolFields[] = {
+    {"ShowWorkspaceStrip", &OverviewConfig::showWorkspaceStrip},
+    {"ShowWorkspaceLabels", &OverviewConfig::showWorkspaceLabels},
+    {"ShowWorkspaceStripInApps", &OverviewConfig::showWorkspaceStripInApps},
+    {"ShowAdjacentPeeks", &OverviewConfig::showAdjacentPeeks},
+    {"OverviewWheelSwitchDesktop", &OverviewConfig::overviewWheelSwitchDesktop},
+    {"InvertOverviewWheel", &OverviewConfig::invertOverviewWheel},
+    {"TypeToSearch", &OverviewConfig::typeToSearch},
+    {"SearchShowDescriptions", &OverviewConfig::searchShowDescriptions},
+    {"SearchHiddenApps", &OverviewConfig::searchHiddenApps},
+    {"ShowWindowTitles", &OverviewConfig::showWindowTitles},
+    {"ShowWindowCloseButtons", &OverviewConfig::showWindowCloseButtons},
+    {"ShowStageFrame", &OverviewConfig::showStageFrame},
+    {"ShowMinimizedWindows", &OverviewConfig::showMinimizedWindows},
+    {"PanelForwardOtherButtons", &OverviewConfig::panelForwardOtherButtons},
+    {"CloseOnAppGridClick", &OverviewConfig::closeOnAppGridClick},
+    {"CloseOnMetaNumber", &OverviewConfig::closeOnMetaNumber},
+    {"DoubleTapMetaApps", &OverviewConfig::doubleTapMetaApps},
+    {"ShowAppLabels", &OverviewConfig::showAppLabels},
+    {"InvertAppGridWheel", &OverviewConfig::invertAppGridWheel},
+    {"AppGridRememberPage", &OverviewConfig::appGridRememberPage},
+    {"HideDockedAppsInGrid", &OverviewConfig::hideDockedAppsInGrid},
+    {"AppGridFreePlacement", &OverviewConfig::appGridFreePlacement},
+    {"ShowSortPageContextMenu", &OverviewConfig::showSortPageContextMenu},
+};
+
+// Screen edges and corners, in KWin's ElectricBorder order (= index). They are not stored one by one:
+// "BorderActivate" is the list KDE's own Screen Edges page writes for effects, so both pages always
+// show the same thing. "AppGridBorderActivate" is ours.
+struct EdgeField {
+    const char *key;
+    int OverviewConfig::*member;
+};
+inline constexpr EdgeField kEdgeFields[] = {
+    {"EdgeTop", &OverviewConfig::edgeTop},
+    {"EdgeTopRight", &OverviewConfig::edgeTopRight},
+    {"EdgeRight", &OverviewConfig::edgeRight},
+    {"EdgeBottomRight", &OverviewConfig::edgeBottomRight},
+    {"EdgeBottom", &OverviewConfig::edgeBottom},
+    {"EdgeBottomLeft", &OverviewConfig::edgeBottomLeft},
+    {"EdgeLeft", &OverviewConfig::edgeLeft},
+    {"EdgeTopLeft", &OverviewConfig::edgeTopLeft},
+};
+inline constexpr int kEdgeCount = 8;
+
+inline bool OverviewConfig::operator==(const OverviewConfig &other) const
 {
-    return qBound(static_cast<int>(Disabled), action, static_cast<int>(PrevDesktop));
+    return std::all_of(std::begin(kIntFields), std::end(kIntFields), [&](const IntField &f) { return this->*f.member == other.*f.member; })
+        && std::all_of(std::begin(kEdgeFields), std::end(kEdgeFields), [&](const EdgeField &f) { return this->*f.member == other.*f.member; })
+        && std::all_of(std::begin(kBoolFields), std::end(kBoolFields), [&](const BoolField &f) { return this->*f.member == other.*f.member; })
+        && std::all_of(std::begin(kDoubleFields), std::end(kDoubleFields), [&](const DoubleField &f) {
+               return qFuzzyCompare(1.0 + this->*f.member, 1.0 + other.*f.member);
+           });
 }
 
 inline OverviewConfig clampOverviewConfig(OverviewConfig cfg)
 {
-    cfg.swipe3Up = clampSwipeAction(cfg.swipe3Up);
-    cfg.swipe3Down = clampSwipeAction(cfg.swipe3Down);
-    cfg.swipe3Left = clampSwipeAction(cfg.swipe3Left);
-    cfg.swipe3Right = clampSwipeAction(cfg.swipe3Right);
-
-    cfg.swipe4Up = clampSwipeAction(cfg.swipe4Up);
-    cfg.swipe4Down = clampSwipeAction(cfg.swipe4Down);
-    cfg.swipe4Left = clampSwipeAction(cfg.swipe4Left);
-    cfg.swipe4Right = clampSwipeAction(cfg.swipe4Right);
-
-    cfg.swipeGain = qBound(0.85, cfg.swipeGain, 2.50);
-    cfg.swipeDeadzone = qBound(0.00, cfg.swipeDeadzone, 0.08);
-    cfg.swipeCommitThreshold = qBound(0.10, cfg.swipeCommitThreshold, 0.45);
+    for (const IntField &f : kIntFields) {
+        cfg.*f.member = qBound(f.min, cfg.*f.member, f.max);
+    }
+    for (const DoubleField &f : kDoubleFields) {
+        cfg.*f.member = qBound(f.min, cfg.*f.member, f.max);
+    }
+    for (const EdgeField &f : kEdgeFields) {
+        cfg.*f.member = qBound(int(EdgeNothing), cfg.*f.member, int(EdgeAppGrid));
+    }
     cfg.swipeCommitThreshold = qMin(cfg.swipeCommitThreshold, cfg.swipeGain * 0.45);
-    cfg.swipeVelocityThreshold = qBound(0.25, cfg.swipeVelocityThreshold, 2.50);
-    cfg.swipeCooldownMs = qBound(0, cfg.swipeCooldownMs, 500);
-
-    cfg.workspaceOrientation = qBound(static_cast<int>(Horizontal), cfg.workspaceOrientation, static_cast<int>(Vertical));
-    cfg.workspaceLayoutMode = qBound(static_cast<int>(FollowSystemDesktopGrid), cfg.workspaceLayoutMode, static_cast<int>(ForceVerticalWorkspaces));
-    cfg.workspaceStripPosition = qBound(static_cast<int>(StripPosAuto), cfg.workspaceStripPosition, static_cast<int>(StripPosRight));
-    cfg.workspaceStripAlignment = qBound(static_cast<int>(AlignCenter), cfg.workspaceStripAlignment, static_cast<int>(AlignEnd));
-    cfg.workspaceStripScalePct = qBound(60, cfg.workspaceStripScalePct, 150);
-
-    cfg.adjacentPeekSizePct = qBound(3, cfg.adjacentPeekSizePct, 18);
-
-    cfg.searchBarPosition = qBound(static_cast<int>(SearchPosTop), cfg.searchBarPosition, static_cast<int>(SearchPosDisabled));
-    cfg.searchBarAlignment = qBound(static_cast<int>(AlignCenter), cfg.searchBarAlignment, static_cast<int>(AlignEnd));
-    cfg.searchBarWidthPct = qBound(25, cfg.searchBarWidthPct, 80);
-
-    cfg.windowHeapPadding = qBound(4, cfg.windowHeapPadding, 36);
-    cfg.backdropClickAction = qBound(static_cast<int>(BackdropExitToDesktop), cfg.backdropClickAction, static_cast<int>(BackdropDisabled));
-
-    cfg.systemPanelsMode = qBound(static_cast<int>(TopAndDock), cfg.systemPanelsMode, static_cast<int>(NoPanels));
-    cfg.appGridColumns = qBound(4, cfg.appGridColumns, 10);
-    cfg.appGridRows = qBound(3, cfg.appGridRows, 8);
-    cfg.appGridOrientation = qBound(static_cast<int>(Horizontal), cfg.appGridOrientation, static_cast<int>(Vertical));
-    cfg.appGridScrollAxis = qBound(static_cast<int>(AutoScrollAxis), cfg.appGridScrollAxis, static_cast<int>(VerticalScrollAxis));
-    cfg.appGridHAlignment = qBound(static_cast<int>(AlignCenter), cfg.appGridHAlignment, static_cast<int>(AlignEnd));
-    cfg.appGridVAlignment = qBound(static_cast<int>(AlignCenter), cfg.appGridVAlignment, static_cast<int>(AlignEnd));
-    cfg.appGridWidthPct = qBound(50, cfg.appGridWidthPct, 100);
-    cfg.appGridHeightPct = qBound(50, cfg.appGridHeightPct, 100);
-    cfg.appGridIconScalePct = qBound(65, cfg.appGridIconScalePct, 140);
-    cfg.pageDotsPosition = qBound(static_cast<int>(DotsPosAuto), cfg.pageDotsPosition, static_cast<int>(DotsPosHidden));
-
-    cfg.folderMode = qBound(static_cast<int>(FoldersDragAndMenu), cfg.folderMode, static_cast<int>(FoldersDisabled));
-    cfg.folderPopupPosition = qBound(static_cast<int>(FolderPosCenter), cfg.folderPopupPosition, static_cast<int>(FolderPosNearIcon));
-    cfg.folderColumns = qBound(2, cfg.folderColumns, 6);
-    cfg.folderRows = qBound(2, cfg.folderRows, 6);
-    cfg.folderViewMode = qBound(static_cast<int>(FolderPaginated), cfg.folderViewMode, static_cast<int>(FolderScrollable));
+    if (cfg.doubleTapMs > 0) {
+        cfg.doubleTapMs = qMax(150, cfg.doubleTapMs);
+    }
     return cfg;
 }
 
 inline OverviewConfig loadOverviewConfig(const KConfigGroup &group)
 {
     OverviewConfig cfg;
-    cfg.swipe3Up = group.readEntry(QStringLiteral("Swipe3Up"), cfg.swipe3Up);
-    cfg.swipe3Down = group.readEntry(QStringLiteral("Swipe3Down"), cfg.swipe3Down);
-    cfg.swipe3Left = group.readEntry(QStringLiteral("Swipe3Left"), cfg.swipe3Left);
-    cfg.swipe3Right = group.readEntry(QStringLiteral("Swipe3Right"), cfg.swipe3Right);
+    for (const IntField &f : kIntFields) {
+        cfg.*f.member = group.readEntry(f.key, cfg.*f.member);
+    }
+    for (const DoubleField &f : kDoubleFields) {
+        cfg.*f.member = group.readEntry(f.key, cfg.*f.member);
+    }
+    for (const BoolField &f : kBoolFields) {
+        cfg.*f.member = group.readEntry(f.key, cfg.*f.member);
+    }
 
-    cfg.swipe4Up = group.readEntry(QStringLiteral("Swipe4Up"), cfg.swipe4Up);
-    cfg.swipe4Down = group.readEntry(QStringLiteral("Swipe4Down"), cfg.swipe4Down);
-    cfg.swipe4Left = group.readEntry(QStringLiteral("Swipe4Left"), cfg.swipe4Left);
-    cfg.swipe4Right = group.readEntry(QStringLiteral("Swipe4Right"), cfg.swipe4Right);
+    const auto readEdges = [&](const char *key, EdgeAction action) {
+        const QList<int> edges = group.readEntry(key, QList<int>());
+        for (int edge : edges) {
+            if (edge >= 0 && edge < kEdgeCount) { // KWin uses 9 for "none"
+                cfg.*kEdgeFields[edge].member = action;
+            }
+        }
+    };
+    readEdges("AppGridBorderActivate", EdgeAppGrid);
+    readEdges("BorderActivate", EdgeOverview);
 
-    cfg.swipeGain = group.readEntry(QStringLiteral("SwipeGain"), cfg.swipeGain);
-    cfg.swipeDeadzone = group.readEntry(QStringLiteral("SwipeDeadzone"), cfg.swipeDeadzone);
-    cfg.swipeCommitThreshold = group.readEntry(QStringLiteral("SwipeCommitThreshold"), cfg.swipeCommitThreshold);
-    cfg.swipeVelocityThreshold = group.readEntry(QStringLiteral("SwipeVelocityThreshold"), cfg.swipeVelocityThreshold);
-    cfg.swipeCooldownMs = group.readEntry(QStringLiteral("SwipeCooldownMs"), cfg.swipeCooldownMs);
-
-    cfg.workspaceOrientation = group.readEntry(QStringLiteral("WorkspaceOrientation"), cfg.workspaceOrientation);
-    cfg.workspaceLayoutMode = group.hasKey(QStringLiteral("WorkspaceLayoutMode"))
-        ? group.readEntry(QStringLiteral("WorkspaceLayoutMode"), cfg.workspaceLayoutMode)
-        : (cfg.workspaceOrientation == Vertical ? ForceVerticalWorkspaces : FollowSystemDesktopGrid);
-    cfg.showWorkspaceStrip = group.readEntry(QStringLiteral("ShowWorkspaceStrip"), cfg.showWorkspaceStrip);
-    cfg.workspaceStripPosition = group.readEntry(QStringLiteral("WorkspaceStripPosition"), cfg.workspaceStripPosition);
-    cfg.workspaceStripAlignment = group.readEntry(QStringLiteral("WorkspaceStripAlignment"), cfg.workspaceStripAlignment);
-    cfg.workspaceStripScalePct = group.readEntry(QStringLiteral("WorkspaceStripScalePct"), cfg.workspaceStripScalePct);
-    cfg.showWorkspaceLabels = group.readEntry(QStringLiteral("ShowWorkspaceLabels"), cfg.showWorkspaceLabels);
-    cfg.showWorkspaceStripInApps = group.readEntry(QStringLiteral("ShowWorkspaceStripInApps"), cfg.showWorkspaceStripInApps);
-
-    cfg.showAdjacentPeeks = group.readEntry(QStringLiteral("ShowAdjacentPeeks"), cfg.showAdjacentPeeks);
-    cfg.adjacentPeekSizePct = group.readEntry(QStringLiteral("AdjacentPeekSizePct"), cfg.adjacentPeekSizePct);
-    cfg.overviewWheelSwitchDesktop = group.readEntry(QStringLiteral("OverviewWheelSwitchDesktop"), cfg.overviewWheelSwitchDesktop);
-    cfg.invertOverviewWheel = group.readEntry(QStringLiteral("InvertOverviewWheel"), cfg.invertOverviewWheel);
-
-    cfg.searchBarPosition = group.readEntry(QStringLiteral("SearchBarPosition"), cfg.searchBarPosition);
-    cfg.searchBarAlignment = group.readEntry(QStringLiteral("SearchBarAlignment"), cfg.searchBarAlignment);
-    cfg.searchBarWidthPct = group.readEntry(QStringLiteral("SearchBarWidthPct"), cfg.searchBarWidthPct);
-
-    cfg.showWindowTitles = group.readEntry(QStringLiteral("ShowWindowTitles"), cfg.showWindowTitles);
-    cfg.showWindowCloseButtons = group.readEntry(QStringLiteral("ShowWindowCloseButtons"), cfg.showWindowCloseButtons);
-    cfg.showStageFrame = group.readEntry(QStringLiteral("ShowStageFrame"), cfg.showStageFrame);
-    cfg.windowHeapPadding = group.readEntry(QStringLiteral("WindowHeapPadding"), cfg.windowHeapPadding);
-    cfg.backdropClickAction = group.readEntry(QStringLiteral("BackdropClickAction"), cfg.backdropClickAction);
-
-    cfg.systemPanelsMode = group.readEntry(QStringLiteral("SystemPanelsMode"), cfg.systemPanelsMode);
-    cfg.closeOnDockClick = group.readEntry(QStringLiteral("CloseOnDockClick"), cfg.closeOnDockClick);
-    cfg.closeOnAppGridClick = group.readEntry(QStringLiteral("CloseOnAppGridClick"), cfg.closeOnAppGridClick);
-    cfg.closeOnMetaNumber = group.readEntry(QStringLiteral("CloseOnMetaNumber"), cfg.closeOnMetaNumber);
-    cfg.doubleTapMetaApps = group.readEntry(QStringLiteral("DoubleTapMetaApps"), cfg.doubleTapMetaApps);
-
-    cfg.appGridColumns = group.readEntry(QStringLiteral("AppGridColumns"), cfg.appGridColumns);
-    cfg.appGridRows = group.readEntry(QStringLiteral("AppGridRows"), cfg.appGridRows);
-    cfg.appGridOrientation = group.readEntry(QStringLiteral("AppGridOrientation"), cfg.appGridOrientation);
-    cfg.appGridScrollAxis = group.readEntry(QStringLiteral("AppGridScrollAxis"), cfg.appGridScrollAxis);
-    cfg.appGridHAlignment = group.readEntry(QStringLiteral("AppGridHAlignment"), cfg.appGridHAlignment);
-    cfg.appGridVAlignment = group.readEntry(QStringLiteral("AppGridVAlignment"), cfg.appGridVAlignment);
-    cfg.appGridWidthPct = group.readEntry(QStringLiteral("AppGridWidthPct"), cfg.appGridWidthPct);
-    cfg.appGridHeightPct = group.readEntry(QStringLiteral("AppGridHeightPct"), cfg.appGridHeightPct);
-    cfg.appGridIconScalePct = group.readEntry(QStringLiteral("AppGridIconScalePct"), cfg.appGridIconScalePct);
-    cfg.showAppLabels = group.readEntry(QStringLiteral("ShowAppLabels"), cfg.showAppLabels);
-    cfg.pageDotsPosition = group.readEntry(QStringLiteral("PageDotsPosition"), cfg.pageDotsPosition);
-    cfg.hideDockedAppsInGrid = group.readEntry(QStringLiteral("HideDockedAppsInGrid"), cfg.hideDockedAppsInGrid);
-    cfg.appGridFreePlacement = group.readEntry(QStringLiteral("AppGridFreePlacement"), cfg.appGridFreePlacement);
-    cfg.showSortPageContextMenu = group.readEntry(QStringLiteral("ShowSortPageContextMenu"), cfg.showSortPageContextMenu);
-
-    cfg.folderMode = group.readEntry(QStringLiteral("FolderMode"), cfg.folderMode);
-    cfg.folderPopupPosition = group.readEntry(QStringLiteral("FolderPopupPosition"), cfg.folderPopupPosition);
-    cfg.folderColumns = group.readEntry(QStringLiteral("FolderColumns"), cfg.folderColumns);
-    cfg.folderRows = group.readEntry(QStringLiteral("FolderRows"), cfg.folderRows);
-    cfg.folderViewMode = group.readEntry(QStringLiteral("FolderViewMode"), cfg.folderViewMode);
-
+    // Settings written by earlier versions
+    if (!group.hasKey("WorkspaceLayoutMode") && group.readEntry("WorkspaceOrientation", 0) == Vertical) {
+        cfg.workspaceLayoutMode = ForceVerticalWorkspaces;
+    }
+    if (!group.hasKey("DockClickAction") && !group.readEntry("CloseOnDockClick", true)) {
+        cfg.dockClickAction = PanelClickNothing;
+        cfg.panelClickAction = PanelClickNothing;
+    }
     return clampOverviewConfig(cfg);
 }
 
 inline void saveOverviewConfig(KConfigGroup &group, const OverviewConfig &rawCfg)
 {
     const OverviewConfig cfg = clampOverviewConfig(rawCfg);
-
-    group.writeEntry(QStringLiteral("Swipe3Up"), cfg.swipe3Up);
-    group.writeEntry(QStringLiteral("Swipe3Down"), cfg.swipe3Down);
-    group.writeEntry(QStringLiteral("Swipe3Left"), cfg.swipe3Left);
-    group.writeEntry(QStringLiteral("Swipe3Right"), cfg.swipe3Right);
-
-    group.writeEntry(QStringLiteral("Swipe4Up"), cfg.swipe4Up);
-    group.writeEntry(QStringLiteral("Swipe4Down"), cfg.swipe4Down);
-    group.writeEntry(QStringLiteral("Swipe4Left"), cfg.swipe4Left);
-    group.writeEntry(QStringLiteral("Swipe4Right"), cfg.swipe4Right);
-
-    group.writeEntry(QStringLiteral("SwipeGain"), cfg.swipeGain);
-    group.writeEntry(QStringLiteral("SwipeDeadzone"), cfg.swipeDeadzone);
-    group.writeEntry(QStringLiteral("SwipeCommitThreshold"), cfg.swipeCommitThreshold);
-    group.writeEntry(QStringLiteral("SwipeVelocityThreshold"), cfg.swipeVelocityThreshold);
-    group.writeEntry(QStringLiteral("SwipeCooldownMs"), cfg.swipeCooldownMs);
-
-    group.writeEntry(QStringLiteral("WorkspaceOrientation"), cfg.workspaceOrientation);
-    group.writeEntry(QStringLiteral("WorkspaceLayoutMode"), cfg.workspaceLayoutMode);
-    group.writeEntry(QStringLiteral("ShowWorkspaceStrip"), cfg.showWorkspaceStrip);
-    group.writeEntry(QStringLiteral("WorkspaceStripPosition"), cfg.workspaceStripPosition);
-    group.writeEntry(QStringLiteral("WorkspaceStripAlignment"), cfg.workspaceStripAlignment);
-    group.writeEntry(QStringLiteral("WorkspaceStripScalePct"), cfg.workspaceStripScalePct);
-    group.writeEntry(QStringLiteral("ShowWorkspaceLabels"), cfg.showWorkspaceLabels);
-    group.writeEntry(QStringLiteral("ShowWorkspaceStripInApps"), cfg.showWorkspaceStripInApps);
-
-    group.writeEntry(QStringLiteral("ShowAdjacentPeeks"), cfg.showAdjacentPeeks);
-    group.writeEntry(QStringLiteral("AdjacentPeekSizePct"), cfg.adjacentPeekSizePct);
-    group.writeEntry(QStringLiteral("OverviewWheelSwitchDesktop"), cfg.overviewWheelSwitchDesktop);
-    group.writeEntry(QStringLiteral("InvertOverviewWheel"), cfg.invertOverviewWheel);
-
-    group.writeEntry(QStringLiteral("SearchBarPosition"), cfg.searchBarPosition);
-    group.writeEntry(QStringLiteral("SearchBarAlignment"), cfg.searchBarAlignment);
-    group.writeEntry(QStringLiteral("SearchBarWidthPct"), cfg.searchBarWidthPct);
-
-    group.writeEntry(QStringLiteral("ShowWindowTitles"), cfg.showWindowTitles);
-    group.writeEntry(QStringLiteral("ShowWindowCloseButtons"), cfg.showWindowCloseButtons);
-    group.writeEntry(QStringLiteral("ShowStageFrame"), cfg.showStageFrame);
-    group.writeEntry(QStringLiteral("WindowHeapPadding"), cfg.windowHeapPadding);
-    group.writeEntry(QStringLiteral("BackdropClickAction"), cfg.backdropClickAction);
-
-    group.writeEntry(QStringLiteral("SystemPanelsMode"), cfg.systemPanelsMode);
-    group.writeEntry(QStringLiteral("CloseOnDockClick"), cfg.closeOnDockClick);
-    group.writeEntry(QStringLiteral("CloseOnAppGridClick"), cfg.closeOnAppGridClick);
-    group.writeEntry(QStringLiteral("CloseOnMetaNumber"), cfg.closeOnMetaNumber);
-    group.writeEntry(QStringLiteral("DoubleTapMetaApps"), cfg.doubleTapMetaApps);
-
-    group.writeEntry(QStringLiteral("AppGridColumns"), cfg.appGridColumns);
-    group.writeEntry(QStringLiteral("AppGridRows"), cfg.appGridRows);
-    group.writeEntry(QStringLiteral("AppGridOrientation"), cfg.appGridOrientation);
-    group.writeEntry(QStringLiteral("AppGridScrollAxis"), cfg.appGridScrollAxis);
-    group.writeEntry(QStringLiteral("AppGridHAlignment"), cfg.appGridHAlignment);
-    group.writeEntry(QStringLiteral("AppGridVAlignment"), cfg.appGridVAlignment);
-    group.writeEntry(QStringLiteral("AppGridWidthPct"), cfg.appGridWidthPct);
-    group.writeEntry(QStringLiteral("AppGridHeightPct"), cfg.appGridHeightPct);
-    group.writeEntry(QStringLiteral("AppGridIconScalePct"), cfg.appGridIconScalePct);
-    group.writeEntry(QStringLiteral("ShowAppLabels"), cfg.showAppLabels);
-    group.writeEntry(QStringLiteral("PageDotsPosition"), cfg.pageDotsPosition);
-    group.writeEntry(QStringLiteral("HideDockedAppsInGrid"), cfg.hideDockedAppsInGrid);
-    group.writeEntry(QStringLiteral("AppGridFreePlacement"), cfg.appGridFreePlacement);
-    group.writeEntry(QStringLiteral("ShowSortPageContextMenu"), cfg.showSortPageContextMenu);
-
-    group.writeEntry(QStringLiteral("FolderMode"), cfg.folderMode);
-    group.writeEntry(QStringLiteral("FolderPopupPosition"), cfg.folderPopupPosition);
-    group.writeEntry(QStringLiteral("FolderColumns"), cfg.folderColumns);
-    group.writeEntry(QStringLiteral("FolderRows"), cfg.folderRows);
-    group.writeEntry(QStringLiteral("FolderViewMode"), cfg.folderViewMode);
+    for (const IntField &f : kIntFields) {
+        group.writeEntry(f.key, cfg.*f.member);
+    }
+    for (const DoubleField &f : kDoubleFields) {
+        group.writeEntry(f.key, cfg.*f.member);
+    }
+    for (const BoolField &f : kBoolFields) {
+        group.writeEntry(f.key, cfg.*f.member);
+    }
+    const auto writeEdges = [&](const char *key, EdgeAction action) {
+        QList<int> edges;
+        for (int edge = 0; edge < kEdgeCount; ++edge) {
+            if (cfg.*kEdgeFields[edge].member == action) {
+                edges.append(edge);
+            }
+        }
+        if (edges.isEmpty()) {
+            group.deleteEntry(key);
+        } else {
+            group.writeEntry(key, edges);
+        }
+    };
+    writeEdges("BorderActivate", EdgeOverview);
+    writeEdges("AppGridBorderActivate", EdgeAppGrid);
+    group.deleteEntry("WorkspaceOrientation");
+    group.deleteEntry("CloseOnDockClick");
 }
 
 } // namespace OverviewConfig

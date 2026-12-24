@@ -124,10 +124,72 @@ KWinComponents.SceneEffect {
         }
     }
 
+    // Repeats a panel click once the scene is closed. Only clicks when that panel really is the
+    // window under the pointer, so nothing underneath a hidden panel is ever hit.
+    Timer {
+        id: panelClickTimer
+        interval: 40
+        repeat: true
+        triggeredOnStart: true
+        property var panel: null
+        property point pos
+        property point cursorBefore
+        property int button: 0
+        property int attempts: 0
+
+        function begin(window, globalPos, mouseButton) {
+            panel = window
+            pos = globalPos
+            button = mouseButton
+            cursorBefore = KWinComponents.Workspace.cursorPos
+            attempts = 0
+            restart()
+        }
+
+        function finish() {
+            stop()
+            panel = null
+        }
+
+        // Auto-hidden panels slide in when the pointer touches the screen edge they belong to
+        function touchScreenEdge() {
+            const area = panel.output ? panel.output.geometry : null
+            if (!area) {
+                return
+            }
+            const right = area.x + area.width - 1
+            const bottom = area.y + area.height - 1
+            const target = panel.width >= panel.height
+                           ? Qt.point(pos.x, panel.y + panel.height / 2 > area.y + area.height / 2 ? bottom : area.y)
+                           : Qt.point(panel.x + panel.width / 2 > area.x + area.width / 2 ? right : area.x, pos.y)
+            ctrl.movePointer(target)
+        }
+
+        onTriggered: {
+            attempts += 1
+            if (!panel || ctrl.sceneVisible || attempts > 25) {
+                finish()
+                return
+            }
+            if (panel.hidden) {
+                touchScreenEdge()
+                return
+            }
+            const top = KWinComponents.Workspace.windowAt(pos, 1)
+            if (top.length > 0 && top[0] === panel) {
+                ctrl.sendPanelClick(pos, button, cursorBefore)
+                finish()
+            }
+        }
+    }
+
     OverviewController {
         id: ctrl
 
         onSceneVisibleChanged: effect.syncEffectVisibility()
+        onPanelClickReady: function(panelWindow, globalPos, button) {
+            panelClickTimer.begin(panelWindow, globalPos, button)
+        }
 
         hostDesktopCount: (KWinComponents.Workspace.desktops || []).length
         hostDesktopGridWidth: KWinComponents.Workspace.desktopGridWidth || 1
@@ -229,6 +291,37 @@ KWinComponents.SceneEffect {
         text: "Toggle Plasma Plus App Grid"
         sequence: "Meta+A"
         onActivated: ctrl.handleAppsShortcut()
+    }
+
+    // Screen edges and corners; the delay and push distance come from KDE's Screen Edges page
+    Instantiator {
+        model: ["EdgeTop", "EdgeTopRight", "EdgeRight", "EdgeBottomRight",
+                "EdgeBottom", "EdgeBottomLeft", "EdgeLeft", "EdgeTopLeft"].map(function(key, index) {
+            return { edge: index, action: ctrl.options[key] }
+        }).filter(function(e) { return e.action !== 0 })
+
+        delegate: KWinComponents.ScreenEdgeHandler {
+            required property var modelData
+            edge: modelData.edge
+            mode: KWinComponents.ScreenEdgeHandler.Pointer
+            onActivated: {
+                // Revealing an auto-hidden panel for a click touches the edge as well
+                if (!panelClickTimer.running) {
+                    ctrl.handleScreenEdge(modelData.action === 2)
+                }
+            }
+        }
+    }
+
+    Instantiator {
+        model: ctrl.touchEdges
+
+        delegate: KWinComponents.ScreenEdgeHandler {
+            required property int modelData
+            edge: modelData
+            mode: KWinComponents.ScreenEdgeHandler.Touch
+            onActivated: ctrl.handleScreenEdge(false)
+        }
     }
 
     // 8-slot touchpad swipe handlers (3 & 4 fingers x Up, Down, Left, Right)

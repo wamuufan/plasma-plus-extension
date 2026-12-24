@@ -104,7 +104,7 @@ cd plasma-plus-extension-linux-x86_64
   ```bash
   plasmaplus-settings
   ```
-  The `plasmaplus` effect is already enabled upon installation and active after relogin (`Meta+W`, `Meta+A`, and touchpad gestures). Optionally click **Apply Recommended Setup** to bind standalone `Meta` and disable conflicting stock KWin effects (a snapshot of `kwinrc` and `kglobalshortcutsrc` is saved to `~/.local/share/plasma-plus-extension/backup/`). **Restore Backed-Up KDE Defaults** turns the effect off and puts back only the effect and shortcut settings that were changed; everything else you configured since is kept.
+  The `plasmaplus` effect is already enabled upon installation and active after relogin (`Meta+W`, `Meta+A`, and touchpad gestures). Optionally click **Set Up Automatically** to bind standalone `Meta` and disable conflicting stock KWin effects (a snapshot of `kwinrc` and `kglobalshortcutsrc` is saved to `~/.local/share/plasma-plus-extension/backup/`). **Turn Off and Undo Setup** turns the effect off and puts back only the effect and shortcut settings that were changed; everything else you configured since is kept.
 - **Uninstall:** Run the installed uninstaller at any time:
   ```bash
   ~/.local/bin/PlasmaPlus/uninstall.sh
