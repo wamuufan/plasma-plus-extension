@@ -11,11 +11,13 @@ Item {
     required property var primaryLayer
     readonly property Item gridRoot: appGridStage
     property alias appPages: appPages
-    property alias folderTitleInput: folderPopupOverlay.folderTitleInput
-    readonly property Item folderPopup: folderPopupOverlay.folderPopup
-    readonly property Item folderPagesList: folderPopupOverlay.folderPagesList
-    readonly property Item folderScrollView: folderPopupOverlay.folderScrollView
-    readonly property Item folderPointerArea: folderPopupOverlay.folderPointerArea
+    // Created when the first folder is opened; null until then
+    readonly property Item folderPopupOverlay: folderLoader.item
+    readonly property Item folderTitleInput: folderPopupOverlay ? folderPopupOverlay.folderTitleInput : null
+    readonly property Item folderPopup: folderPopupOverlay ? folderPopupOverlay.folderPopup : null
+    readonly property Item folderPagesList: folderPopupOverlay ? folderPopupOverlay.folderPagesList : null
+    readonly property Item folderScrollView: folderPopupOverlay ? folderPopupOverlay.folderScrollView : null
+    readonly property Item folderPointerArea: folderPopupOverlay ? folderPopupOverlay.folderPointerArea : null
 
     anchors.left: parent.left
     anchors.right: parent.right
@@ -28,50 +30,59 @@ Item {
     z: 12
 
     readonly property real labelScale: container.opt.AppLabelScalePct / 100.0
-    readonly property int effectiveDotsPos: container.pageDotsPosition === 0
+    readonly property int effectiveDotsPos: container.opt.PageDotsPosition === 0
                                             ? (container.isVerticalAppGrid ? 4 : 1)
-                                            : container.pageDotsPosition
+                                            : container.opt.PageDotsPosition
     property real openFolderOriginX: width / 2
     property real openFolderOriginY: height / 2
 
-    readonly property bool hasFolderApi: controller.appsModel.pageCount !== undefined
-    readonly property bool isFreePlacement: hasFolderApi && container.appGridFreePlacement && (controller.appsModel.freePlacement === undefined ? true : controller.appsModel.freePlacement)
-    readonly property int layoutRev: hasFolderApi ? controller.appsModel.layoutRevision : 0
+    readonly property bool isFreePlacement: controller.appsModel.freePlacement
+    readonly property int layoutRev: controller.appsModel.layoutRevision
     readonly property int itemsPerPage: container.gridCols * container.gridRows
-    readonly property int basePageCount: hasFolderApi
-                                         ? (layoutRev >= 0 ? controller.appsModel.pageCount : 1)
-                                         : Math.max(1, Math.ceil(controller.appsModel.count / itemsPerPage))
-    readonly property int pageCount: (draggingGridPage >= 0 && hasFolderApi) ? (basePageCount + 1) : basePageCount
+    readonly property int basePageCount: layoutRev >= 0 ? controller.appsModel.pageCount : 1
+    readonly property int pageCount: draggingGridPage >= 0 ? (basePageCount + 1) : basePageCount
     onPageCountChanged: {
         appPages.syncPagesModel()
     }
 
     property string openFolderId: ""
     property bool pendingFocusFolderTitle: false
-    readonly property bool effectFolderOpen: controller.folderOpen === true
+    readonly property bool effectFolderOpen: controller.folderOpen
     onEffectFolderOpenChanged: {
-        if (!effectFolderOpen && openFolderId !== "") {
+        if (!effectFolderOpen) {
+            closeFolder()
+        }
+    }
+    readonly property bool closeFolderTrigger: !controller.appsMode || container.searching || !controller.overviewActive || !container.foldersEnabled
+    onCloseFolderTriggerChanged: {
+        if (closeFolderTrigger) {
+            closeFolder()
+        }
+        keySlot = -1
+    }
+
+    function closeFolder() {
+        if (openFolderId !== "") {
             commitFolderTitle()
             openFolderId = ""
         }
     }
-    readonly property bool closeFolderTrigger: !controller.appsMode || container.searching || (controller.overviewActive === false) || !container.foldersEnabled
-    onCloseFolderTriggerChanged: {
-        if (closeFolderTrigger) {
-            closeContextMenu()
-            if (openFolderId !== "") {
-                commitFolderTitle()
-                openFolderId = ""
-            }
-        }
+
+    // Opens a folder as if its icon in the given slot had been clicked
+    function openFolderAt(folderId, slot) {
+        const g = gridGeometry()
+        const s = Math.max(0, slot)
+        openFolderOriginX = appPages.x + g.gridX + ((s % g.cols) + 0.5) * g.cellW
+        openFolderOriginY = appPages.y + g.gridY + (Math.floor(s / g.cols) + 0.5) * g.cellH
+        openFolderId = folderId || ""
     }
+
     onOpenFolderIdChanged: {
-        if (controller.folderOpen !== undefined) {
-            controller.folderOpen = (openFolderId !== "")
-        }
+        controller.folderOpen = (openFolderId !== "")
+        folderKeyIndex = -1
         if (openFolderId !== "") {
-            closeContextMenu()
-        } else {
+            folderLoader.active = true
+        } else if (folderPopupOverlay) {
             pendingFocusFolderTitle = false
             folderDragIndex = -1
             folderDragOutside = false
@@ -86,7 +97,7 @@ Item {
             }
         }
     }
-    readonly property var openFolderApps: (openFolderId !== "" && hasFolderApi && layoutRev >= 0)
+    readonly property var openFolderApps: (openFolderId !== "" && layoutRev >= 0)
                                           ? controller.appsModel.getFolderApps(openFolderId)
                                           : []
     onOpenFolderAppsChanged: {
@@ -94,29 +105,10 @@ Item {
             openFolderId = ""
         }
     }
-    readonly property string openFolderName: {
-        if (openFolderId === "" || !hasFolderApi) {
-            return ""
-        }
-        const rev = layoutRev
-        if (rev < 0) {
-            return "Folder"
-        }
-        const pCount = controller.appsModel.pageCount
-        for (let p = 0; p < pCount; ++p) {
-            const n = controller.appsModel.pageItemCount(p)
-            for (let s = 0; s < n; ++s) {
-                const item = controller.appsModel.getPageItem(p, s)
-                if (item && item.isFolder && item.id === openFolderId) {
-                    return item.name || "Folder"
-                }
-            }
-        }
-        return "Folder"
-    }
+    readonly property string openFolderName: layoutRev >= 0 ? controller.appsModel.folderName(openFolderId) : ""
 
     function commitFolderTitle() {
-        if (openFolderId !== "" && hasFolderApi) {
+        if (openFolderId !== "") {
             const t = folderTitleInput.text.trim()
             if (t.length > 0 && t !== openFolderName) {
                 controller.appsModel.renameFolder(openFolderId, t)
@@ -124,69 +116,222 @@ Item {
         }
     }
 
-    // App Grid right-click context menu state
-    property bool contextMenuOpen: false
-    property real contextMenuX: 0
-    property real contextMenuY: 0
-    property int contextMenuPage: -1
-    property int contextMenuSlot: -1
-    property var contextMenuTarget: ({})
-    property var contextMenuItems: []
-
-    function closeContextMenu() {
-        contextMenuOpen = false
-        contextMenuItems = []
+    function openTile(entry, slot, newInstance) {
+        if (entry.isFolder === true) {
+            openFolderAt(entry.id, slot)
+        } else if (entry.id) {
+            container.openApp(entry.id, newInstance)
+        }
     }
 
     function openContextMenuAt(stageX, stageY, hit) {
         if (draggingGridPage >= 0 || container.searching || openFolderId !== "") {
             return
         }
-        const items = []
-        let targetEntry = ({})
-        const targetPage = hit ? hit.page : appPages.currentIndex
-        const occupied = Boolean(hit && hit.inBounds && hit.occupied)
-        if (occupied) {
-            targetEntry = itemAtPageSlot(hit.page, hit.slot)
-            if (targetEntry.isFolder === true) {
+        const model = controller.appsModel
+        const page = hit.page
+        const slot = hit.slot
+        let items = []
+        if (hit.inBounds && hit.occupied) {
+            const entry = itemAtPageSlot(page, slot)
+            if (entry.isFolder === true) {
                 if (container.foldersEnabled) {
-                    items.push({ action: "openFolder", label: "Open folder", icon: "document-open" })
-                    items.push({ action: "renameFolder", label: "Rename folder", icon: "edit-rename" })
+                    items.push({ label: "Open Folder", icon: "document-open", run: function() { appGridStage.openFolderAt(entry.id, slot) } })
+                    items.push({ label: "Rename Folder", icon: "edit-rename", run: function() {
+                        appGridStage.openFolderAt(entry.id, slot)
+                        appGridStage.focusFolderTitleAfterOpen()
+                    } })
                 }
-                items.push({ action: "dissolveFolder", label: "Ungroup folder", icon: "edit-delete-remove" })
-            } else if (container.foldersEnabled && hasFolderApi) {
-                items.push({ action: "createFolder", label: "Create folder", icon: "folder-new" })
-                const folders = controller.appsModel.listFolders ? controller.appsModel.listFolders() : []
-                for (let i = 0; i < folders.length; ++i) {
-                    const f = folders[i]
-                    if (f && f.id) {
-                        items.push({
-                            action: "addToFolder",
-                            folderId: f.id,
-                            label: "Add to \"" + (f.name || "Folder") + "\"",
-                            icon: "folder"
-                        })
+                items.push({ label: "Ungroup Folder", icon: "edit-delete-remove", run: function() { model.dissolveFolder(entry.id) } })
+            } else {
+                items = container.appMenuEntries(entry.id)
+                items.push({ isSeparator: true })
+                if (container.foldersEnabled) {
+                    // The layout may change while the menu is open, so look the application up again
+                    const inPlace = function() { return appGridStage.itemAtPageSlot(page, slot).id === entry.id }
+                    items.push({ label: "New Folder", icon: "folder-new", run: function() {
+                        const folderId = inPlace() ? model.createFolderWithApp(page, slot, "") : ""
+                        if (folderId !== "") {
+                            appGridStage.openFolderAt(folderId, slot)
+                            appGridStage.focusFolderTitleAfterOpen()
+                        }
+                    } })
+                    for (const folder of model.listFolders()) {
+                        items.push({ label: "Add to \"" + folder.name + "\"", icon: "folder", run: function() {
+                            if (inPlace()) {
+                                model.addAppToFolder(page, slot, folder.id)
+                            }
+                        } })
+                    }
+                }
+                items.push({ label: "Hide from App Grid", icon: "view-hidden", run: function() { model.hideApp(entry.id) } })
+            }
+        }
+        items.push({ isSeparator: true })
+        if (container.opt.ShowSortPageContextMenu) {
+            items.push({ label: "Sort This Page (A–Z)", icon: "view-sort-ascending", run: function() { model.sortPage(page) } })
+        }
+        if (model.userHiddenCount() > 0) {
+            items.push({ label: "Show Hidden Applications (" + model.userHiddenCount() + ")", icon: "view-visible", run: function() { model.unhideAllApps() } })
+        }
+        const pos = appGridStage.mapToItem(container, stageX, stageY)
+        container.menu.open(pos.x, pos.y, items)
+    }
+
+    // =========================================================================
+    // KEYBOARD
+    // =========================================================================
+    property int keySlot: -1 // selected with the arrow keys, on the current page
+    property int folderKeyIndex: -1
+
+    function isOccupied(page, slot) {
+        const entry = itemAtPageSlot(page, slot)
+        return entry.isEmpty !== true && Boolean(entry.id)
+    }
+
+    // First occupied slot from start in steps, or -1
+    function findSlot(page, start, step) {
+        for (let s = start; s >= 0 && s < itemsPerPage; s += step) {
+            if (isOccupied(page, s)) {
+                return s
+            }
+        }
+        return -1
+    }
+
+    function turnPage(step) {
+        let next = appPages.currentIndex + step
+        if (container.opt.AppGridWrapPages && draggingGridPage < 0 && basePageCount > 1) {
+            next = (next + basePageCount) % basePageCount
+        }
+        if (next < 0 || next >= pageCount || next === appPages.currentIndex) {
+            return false
+        }
+        appPages.currentIndex = next
+        return true
+    }
+
+    function selectOnPage(slot) {
+        keySlot = slot
+        hoveredGridSlot = -1
+    }
+
+    // Moves on to the next page and selects its first (or last) application
+    function selectAcrossPages(step) {
+        if (turnPage(step)) {
+            selectOnPage(step > 0 ? findSlot(appPages.currentIndex, 0, 1) : findSlot(appPages.currentIndex, itemsPerPage - 1, -1))
+        }
+    }
+
+    // The occupied slot in the next row that has one, as close as possible to the same column
+    function slotInNextRow(step) {
+        const cols = container.gridCols
+        const col = keySlot % cols
+        for (let row = Math.floor(keySlot / cols) + step; row >= 0 && row < container.gridRows; row += step) {
+            for (let offset = 0; offset < cols; ++offset) {
+                for (const c of [col - offset, col + offset]) {
+                    if (c >= 0 && c < cols && isOccupied(appPages.currentIndex, row * cols + c)) {
+                        return row * cols + c
                     }
                 }
             }
         }
-        if (container.showSortPageContextMenu && hasFolderApi) {
-            if (items.length > 0) {
-                items.push({ isSeparator: true })
+        return -1
+    }
+
+    function handleKey(event) {
+        const page = appPages.currentIndex
+        if (openFolderId !== "") {
+            return handleFolderKey(event)
+        }
+        if (event.key === Qt.Key_PageDown || event.key === Qt.Key_PageUp) {
+            turnPage(event.key === Qt.Key_PageDown ? 1 : -1)
+            return true
+        }
+        const isArrow = event.key === Qt.Key_Left || event.key === Qt.Key_Right || event.key === Qt.Key_Up || event.key === Qt.Key_Down
+        if (!container.opt.KeyboardNavigation) {
+            // Arrow keys turn pages
+            const back = event.key === Qt.Key_Left || (container.isVerticalAppGrid && event.key === Qt.Key_Up)
+            const forward = event.key === Qt.Key_Right || (container.isVerticalAppGrid && event.key === Qt.Key_Down)
+            if (back || forward) {
+                turnPage(forward ? 1 : -1)
             }
-            items.push({ action: "sortPage", label: "Sort this page (A–Z)", icon: "view-sort-ascending" })
+            return back || forward
         }
-        if (items.length === 0) {
-            closeContextMenu()
-            return
+        if (isArrow && (keySlot < 0 || !isOccupied(page, keySlot))) {
+            selectOnPage(findSlot(page, 0, 1))
+            return true
         }
-        contextMenuPage = targetPage
-        contextMenuSlot = occupied ? hit.slot : -1
-        contextMenuTarget = occupied ? targetEntry : ({})
-        contextMenuItems = items
-        contextMenuX = stageX
-        contextMenuY = stageY
-        contextMenuOpen = true
+        let slot = -1
+        switch (event.key) {
+        case Qt.Key_Right:
+        case Qt.Key_Left: {
+            const step = event.key === Qt.Key_Right ? 1 : -1
+            slot = findSlot(page, keySlot + step, step)
+            if (slot >= 0) {
+                selectOnPage(slot)
+            } else {
+                selectAcrossPages(step)
+            }
+            return true
+        }
+        case Qt.Key_Down:
+        case Qt.Key_Up: {
+            const step = event.key === Qt.Key_Down ? 1 : -1
+            slot = slotInNextRow(step)
+            if (slot >= 0) {
+                selectOnPage(slot)
+            } else if (container.isVerticalAppGrid) {
+                selectAcrossPages(step)
+            }
+            return true
+        }
+        case Qt.Key_Home:
+            selectOnPage(findSlot(page, 0, 1))
+            return true
+        case Qt.Key_End:
+            selectOnPage(findSlot(page, itemsPerPage - 1, -1))
+            return true
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+        case Qt.Key_Menu:
+            if (keySlot < 0 || !isOccupied(page, keySlot)) {
+                return false
+            }
+            if (event.key === Qt.Key_Menu) {
+                const g = gridGeometry()
+                openContextMenuAt(appPages.x + g.gridX + ((keySlot % g.cols) + 0.5) * g.cellW,
+                                  appPages.y + g.gridY + (Math.floor(keySlot / g.cols) + 0.5) * g.cellH,
+                                  { page: page, slot: keySlot, inBounds: true, occupied: true })
+            } else {
+                openTile(itemAtPageSlot(page, keySlot), keySlot, Boolean(event.modifiers & Qt.ControlModifier))
+            }
+            return true
+        }
+        return false
+    }
+
+    function handleFolderKey(event) {
+        const count = openFolderApps.length
+        const steps = {}
+        steps[Qt.Key_Right] = 1
+        steps[Qt.Key_Left] = -1
+        steps[Qt.Key_Down] = folderPopup.folderCols
+        steps[Qt.Key_Up] = -folderPopup.folderCols
+        steps[Qt.Key_PageDown] = folderPopup.itemsPerFolderPage
+        steps[Qt.Key_PageUp] = -folderPopup.itemsPerFolderPage
+        const step = steps[event.key]
+        if (step !== undefined && container.opt.KeyboardNavigation && count > 0) {
+            folderHoveredIndex = -1
+            folderKeyIndex = folderKeyIndex < 0 ? 0 : Math.max(0, Math.min(count - 1, folderKeyIndex + step))
+            folderPopupOverlay.showIndex(folderKeyIndex)
+            return true
+        }
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && folderKeyIndex >= 0 && folderKeyIndex < count) {
+            container.openApp(openFolderApps[folderKeyIndex].id, Boolean(event.modifiers & Qt.ControlModifier))
+            return true
+        }
+        return false
     }
 
     function focusFolderTitleAfterOpen() {
@@ -198,64 +343,6 @@ Item {
             })
         } else {
             pendingFocusFolderTitle = true
-        }
-    }
-
-    function executeContextMenuAction(item) {
-        if (!item || !hasFolderApi) {
-            closeContextMenu()
-            return
-        }
-        const p = contextMenuPage
-        const s = contextMenuSlot
-        const target = contextMenuTarget
-        const action = item.action || ""
-        closeContextMenu()
-
-        if (action === "createFolder") {
-            if (p >= 0 && s >= 0 && controller.appsModel.createFolderWithApp) {
-                const fid = controller.appsModel.createFolderWithApp(p, s, "Folder")
-                if (fid && fid !== "") {
-                    const g = gridGeometry()
-                    const col = s % g.cols
-                    const row = Math.floor(s / g.cols)
-                    openFolderOriginX = appPages.x + g.gridX + (col + 0.5) * g.cellW
-                    openFolderOriginY = appPages.y + g.gridY + (row + 0.5) * g.cellH
-                    openFolderId = fid
-                    focusFolderTitleAfterOpen()
-                }
-            }
-        } else if (action === "addToFolder") {
-            if (p >= 0 && s >= 0 && item.folderId && controller.appsModel.addAppToFolder) {
-                controller.appsModel.addAppToFolder(p, s, item.folderId)
-            }
-        } else if (action === "openFolder") {
-            if (target && target.id) {
-                const g = gridGeometry()
-                const col = s >= 0 ? (s % g.cols) : 0
-                const row = s >= 0 ? Math.floor(s / g.cols) : 0
-                openFolderOriginX = appPages.x + g.gridX + (col + 0.5) * g.cellW
-                openFolderOriginY = appPages.y + g.gridY + (row + 0.5) * g.cellH
-                openFolderId = target.id || ""
-            }
-        } else if (action === "renameFolder") {
-            if (target && target.id) {
-                const g = gridGeometry()
-                const col = s >= 0 ? (s % g.cols) : 0
-                const row = s >= 0 ? Math.floor(s / g.cols) : 0
-                openFolderOriginX = appPages.x + g.gridX + (col + 0.5) * g.cellW
-                openFolderOriginY = appPages.y + g.gridY + (row + 0.5) * g.cellH
-                openFolderId = target.id || ""
-                focusFolderTitleAfterOpen()
-            }
-        } else if (action === "dissolveFolder") {
-            if (target && target.id && controller.appsModel.dissolveFolder) {
-                controller.appsModel.dissolveFolder(target.id || "")
-            }
-        } else if (action === "sortPage") {
-            if (p >= 0 && controller.appsModel.sortPage) {
-                controller.appsModel.sortPage(p)
-            }
         }
     }
 
@@ -297,7 +384,6 @@ Item {
         property int pendingSwapSlot: -1
         onTriggered: {
             if (!appGridStage.isFreePlacement
-                    && appGridStage.hasFolderApi
                     && appGridStage.draggingGridPage >= 0
                     && !appGridStage.hoverIsMerge
                     && pendingSwapPage >= 0
@@ -323,22 +409,22 @@ Item {
     function gridGeometryFor(availW, availH) {
         const cols = container.gridCols
         const rows = container.gridRows
-        const gridW = Math.max(cols * 48, Math.floor(availW * container.appGridWidthFraction))
-        const gridH = Math.max(rows * 48, Math.floor(availH * container.appGridHeightFraction))
+        const gridW = Math.max(cols * 48, Math.floor(availW * container.opt.AppGridWidthPct / 100.0))
+        const gridH = Math.max(rows * 48, Math.floor(availH * container.opt.AppGridHeightPct / 100.0))
         const cellW = Math.max(1, Math.floor(gridW / cols))
         const cellH = Math.max(1, Math.floor(gridH / rows))
         const actualW = cellW * cols
         const actualH = cellH * rows
         let gridX = (availW - actualW) / 2
-        if (container.appGridHAlignment === 1) {
+        if (container.opt.AppGridHAlignment === 1) {
             gridX = 0
-        } else if (container.appGridHAlignment === 2) {
+        } else if (container.opt.AppGridHAlignment === 2) {
             gridX = availW - actualW
         }
         let gridY = (availH - actualH) / 2
-        if (container.appGridVAlignment === 1) {
+        if (container.opt.AppGridVAlignment === 1) {
             gridY = 0
-        } else if (container.appGridVAlignment === 2) {
+        } else if (container.opt.AppGridVAlignment === 2) {
             gridY = availH - actualH
         }
         return { cols: cols, rows: rows, cellW: cellW, cellH: cellH, actualW: actualW, actualH: actualH, gridX: gridX, gridY: gridY }
@@ -349,17 +435,11 @@ Item {
     }
 
     function itemCountOnPage(p) {
-        if (hasFolderApi) {
-            return layoutRev >= 0 ? controller.appsModel.pageItemCount(p) : 0
-        }
-        return Math.max(0, Math.min(itemsPerPage, controller.appsModel.count - p * itemsPerPage))
+        return layoutRev >= 0 ? controller.appsModel.pageItemCount(p) : 0
     }
 
     function itemAtPageSlot(p, s) {
-        if (hasFolderApi) {
-            return (layoutRev >= 0 ? controller.appsModel.getPageItem(p, s) : ({})) || ({})
-        }
-        return controller.appsModel.get(p * itemsPerPage + s) || ({})
+        return (layoutRev >= 0 ? controller.appsModel.getPageItem(p, s) : ({})) || ({})
     }
 
     function gridSlotAtLocal(mx, my) {
@@ -404,7 +484,7 @@ Item {
     }
 
     function startGridDrag(page, slot, itemData, px, py) {
-        closeContextMenu()
+        keySlot = -1
         resetReorderDwell()
         const startPage = (page >= 0) ? page : Math.max(0, appPages.currentIndex)
         draggingGridPage = page
@@ -556,7 +636,7 @@ Item {
         const dropPage = Math.max(0, appPages.currentIndex)
         const preDropBaseCount = basePageCount
 
-        if (!hasFolderApi || srcP < 0 || srcS < 0) {
+        if (srcP < 0 || srcS < 0) {
             draggingGridPage = -1
             draggingGridSlot = -1
             hoverGridPage = -1
@@ -628,9 +708,7 @@ Item {
         hoverIsMerge = false
         draggingItemData = ({})
         pendingEdgeDir = 0
-        if (hasFolderApi) {
-            controller.appsModel.compactEmptyPages()
-        }
+        controller.appsModel.compactEmptyPages()
         const clamped = Math.min(keepPage, Math.max(0, basePageCount - 1))
         if (appPages.currentIndex !== clamped) {
             appPages.currentIndex = clamped
@@ -726,7 +804,7 @@ Item {
         }
 
         const hit = folderHitAt(localX, localY)
-        if (hit && hit.idx !== folderDragIndex && !swapCooldownTimer.running && hasFolderApi && openFolderId !== "") {
+        if (hit && hit.idx !== folderDragIndex && !swapCooldownTimer.running && openFolderId !== "") {
             controller.appsModel.moveFolderApp(openFolderId, folderDragIndex, hit.idx)
             folderDragIndex = hit.idx
             swapCooldownTimer.restart()
@@ -745,7 +823,7 @@ Item {
         folderDragOutside = false
         folderDragApp = ({})
 
-        if (!hasFolderApi || fid === "" || src < 0) {
+        if (fid === "" || src < 0) {
             return
         }
         if (outside && appId !== "") {
@@ -902,16 +980,10 @@ Item {
         wheelAccum += container.opt.InvertAppGridWheel ? -delta : delta
         wheelResetTimer.restart()
 
-        if (wheelAccum <= -35) {
+        if (Math.abs(wheelAccum) >= 35) {
+            const step = wheelAccum < 0 ? 1 : -1
             wheelAccum = 0
-            if (appPages.currentIndex < appGridStage.pageCount - 1) {
-                appPages.currentIndex += 1
-                wheelCooldown.restart()
-            }
-        } else if (wheelAccum >= 35) {
-            wheelAccum = 0
-            if (appPages.currentIndex > 0) {
-                appPages.currentIndex -= 1
+            if (turnPage(step) && wheelCooldown.interval > 0) {
                 wheelCooldown.restart()
             }
         }
@@ -919,8 +991,7 @@ Item {
 
     Timer {
         id: wheelCooldown
-        interval: 260
-        repeat: false
+        interval: container.opt.AppGridWheelCooldownMs
     }
 
     Timer {
@@ -968,7 +1039,8 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         clip: true
         onCurrentIndexChanged: {
-            appGridStage.closeContextMenu()
+            container.menu.close()
+            appGridStage.keySlot = -1
             if (pageRestored) {
                 controller.lastAppGridPage = Math.max(0, currentIndex)
             }
@@ -976,10 +1048,11 @@ Item {
         property bool pageRestored: false
 
         property bool gridReady: false
-        readonly property bool shouldPopulateGrid: container.ovFactor > 0.85
+        // Creating all icons takes a few frames. Do it once the overview has opened, not on the way.
+        readonly property bool shouldPopulateGrid: container.ovFactor > 0.999
                                                    || container.appsProgress > 0.001
                                                    || controller.appsMode
-                                                   || (controller.appsGestureInProgress === true)
+                                                   || controller.appsGestureInProgress
         function syncPagesModel() {
             const targetCount = gridReady ? Math.max(0, appGridStage.pageCount) : 0
             if (appPagesModel.count === targetCount) {
@@ -1027,6 +1100,12 @@ Item {
             width: appPages.width
             height: appPages.height
 
+            // Only the page in view is needed for the opening animation; the others follow when it is over
+            readonly property bool mayPopulate: ListView.isCurrentItem || container.appGridReveal > 0.999
+            property bool populated: false
+            onMayPopulateChanged: populated = populated || mayPopulate
+            Component.onCompleted: populated = populated || mayPopulate
+
             readonly property int countOnPage: appGridStage.itemCountOnPage(pageDelegate.index)
             readonly property bool isTrailingNewPage: appGridStage.draggingGridPage >= 0 && pageDelegate.index === appGridStage.basePageCount
 
@@ -1072,7 +1151,9 @@ Item {
                 }
 
                 Repeater {
-                    model: appGridStage.isFreePlacement ? (pageDelegate.isTrailingNewPage ? 0 : appGridStage.itemsPerPage) : pageDelegate.countOnPage
+                    model: !pageDelegate.populated
+                           ? 0
+                           : (appGridStage.isFreePlacement ? (pageDelegate.isTrailingNewPage ? 0 : appGridStage.itemsPerPage) : pageDelegate.countOnPage)
 
                     delegate: Item {
                         id: appTile
@@ -1080,7 +1161,9 @@ Item {
                         readonly property var entry: appGridStage.itemAtPageSlot(pageDelegate.index, index)
                         readonly property bool isFolder: entry.isFolder === true
                         readonly property bool isEmptySlot: entry.isEmpty === true || (!isFolder && (!entry.id || entry.id === ""))
-                        readonly property bool isHovered: !isEmptySlot && appGridStage.hoveredGridPage === pageDelegate.index && appGridStage.hoveredGridSlot === index
+                        readonly property bool isKeySelected: appGridStage.keySlot === index && !isEmptySlot && appPages.currentIndex === pageDelegate.index
+                        readonly property bool isHovered: isKeySelected || (!isEmptySlot && appGridStage.hoveredGridPage === pageDelegate.index && appGridStage.hoveredGridSlot === index)
+                        readonly property bool isRunning: container.opt.ShowRunningIndicators && !isFolder && !isEmptySlot && container.runningApps[entry.id] !== undefined
                         readonly property bool isPressedTile: !isEmptySlot && gridPointerArea.pressed && gridPointerArea.pressPage === pageDelegate.index && gridPointerArea.pressSlot === index && appGridStage.draggingGridPage < 0
                         readonly property bool isBeingDragged: !isEmptySlot && appGridStage.draggingGridPage === pageDelegate.index && appGridStage.draggingGridSlot === index
                         readonly property bool isMergeHover: !isEmptySlot && appGridStage.draggingGridPage >= 0 && appGridStage.hoverIsMerge && appGridStage.hoverGridPage === pageDelegate.index && appGridStage.hoverGridSlot === index && !isBeingDragged
@@ -1121,7 +1204,7 @@ Item {
                                           : ((appTile.isMergeHover || appTile.isBeingDragged || appTile.isSwapHover || appTile.isHovered) ? (appTile.isMergeHover ? 2 : 1) : 0)
                             border.color: appTile.isEmptySlot
                                           ? (appTile.isEmptyDropTarget ? container.accentBorder : "transparent")
-                                          : (appTile.isMergeHover
+                                          : ((appTile.isMergeHover || appTile.isKeySelected)
                                              ? container.accentBorder
                                              : ((appTile.isBeingDragged || appTile.isSwapHover)
                                                 ? container.sysFocus
@@ -1130,11 +1213,22 @@ Item {
                                    ? 1.0
                                    : (appTile.isMergeHover
                                       ? 1.08
-                                      : (appTile.isPressedTile ? 0.97 : ((appTile.isHovered || appTile.isSwapHover) ? 1.03 : 1.0)))
+                                      : (appTile.isPressedTile ? 0.97 : ((appTile.isHovered || appTile.isSwapHover) ? container.opt.AppHoverScalePct / 100.0 : 1.0)))
 
                             Behavior on color { ColorAnimation { duration: container.quickDuration } }
                             Behavior on scale { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
                             Behavior on opacity { NumberAnimation { duration: container.quickDuration } }
+
+                            Rectangle {
+                                visible: appTile.isRunning
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: Kirigami.Units.smallSpacing
+                                width: Kirigami.Units.smallSpacing * 3
+                                height: Math.max(3, Kirigami.Units.smallSpacing * 0.75)
+                                radius: height / 2
+                                color: container.sysAccent
+                            }
 
                             Column {
                                 visible: !appTile.isEmptySlot
@@ -1150,33 +1244,15 @@ Item {
                                     source: appTile.entry.iconName || "application-x-executable"
                                 }
 
-                                Rectangle {
+                                Loader {
                                     anchors.horizontalCenter: parent.horizontalCenter
-                                    width: appTile.iconSize
-                                    height: appTile.iconSize
-                                    visible: appTile.isFolder
-                                    radius: container.plasmaCardRadius
-                                    color: container.glassSurface
-                                    border.width: 1
-                                    border.color: container.glassBorder
-
-                                    Grid {
-                                        id: miniPreviewGrid
-                                        anchors.centerIn: parent
-                                        columns: 2
-                                        spacing: Kirigami.Units.smallSpacing
-                                        readonly property real miniSize: Math.max(12, Math.floor((parent.width - Kirigami.Units.smallSpacing * 3) / 2))
-
-                                        Repeater {
-                                            model: Math.min(4, (appTile.entry.previewIcons || []).length)
-
-                                            Kirigami.Icon {
-                                                required property int index
-                                                width: miniPreviewGrid.miniSize
-                                                height: miniPreviewGrid.miniSize
-                                                source: (appTile.entry.previewIcons || [])[index] || "application-x-executable"
-                                            }
-                                        }
+                                    active: appTile.isFolder
+                                    visible: active
+                                    sourceComponent: FolderPreview {
+                                        container: gridRoot.container
+                                        width: appTile.iconSize
+                                        height: appTile.iconSize
+                                        icons: appTile.entry.previewIcons || []
                                     }
                                 }
 
@@ -1205,7 +1281,7 @@ Item {
             anchors.fill: parent
             z: 10
             hoverEnabled: true
-            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
             enabled: appGridStage.visible && !container.searching && appGridStage.openFolderId === ""
             cursorShape: appGridStage.draggingGridPage >= 0
                          ? Qt.ClosedHandCursor
@@ -1228,21 +1304,15 @@ Item {
             }
 
             onPressed: function(mouse) {
+                if (dragStarted) {
+                    return // another button while an icon is being dragged
+                }
                 if (mouse.button === Qt.RightButton) {
-                    dragStarted = false
                     pressPage = -1
                     pressSlot = -1
                     pressData = ({})
                     const hit = appGridStage.gridSlotAtLocal(mouse.x, mouse.y)
                     appGridStage.openContextMenuAt(mouse.x + appPages.x, mouse.y + appPages.y, hit)
-                    return
-                }
-                if (appGridStage.contextMenuOpen) {
-                    appGridStage.closeContextMenu()
-                    dragStarted = false
-                    pressPage = -1
-                    pressSlot = -1
-                    pressData = ({})
                     return
                 }
                 pressX = mouse.x
@@ -1261,9 +1331,10 @@ Item {
             }
 
             onPositionChanged: function(mouse) {
-                if (pressed && appGridStage.hasFolderApi && pressSlot >= 0) {
+                appGridStage.keySlot = -1
+                if (pressed && pressSlot >= 0) {
                     if (!dragStarted) {
-                        if (Math.hypot(mouse.x - pressX, mouse.y - pressY) >= 10) {
+                        if ((mouse.buttons & Qt.LeftButton) && Math.hypot(mouse.x - pressX, mouse.y - pressY) >= container.opt.DragStartDistance) {
                             dragStarted = true
                             appGridStage.startGridDrag(pressPage, pressSlot, pressData, mouse.x + appPages.x, mouse.y + appPages.y)
                         }
@@ -1278,6 +1349,9 @@ Item {
             }
 
             onReleased: function(mouse) {
+                if (dragStarted && (mouse.buttons & Qt.LeftButton)) {
+                    return // some other button; the drag goes on
+                }
                 if (dragStarted) {
                     dragStarted = false
                     pressPage = -1
@@ -1288,18 +1362,7 @@ Item {
                 if (pressSlot >= 0 && containsMouse) {
                     const hit = appGridStage.gridSlotAtLocal(mouse.x, mouse.y)
                     if (hit.inBounds && hit.slot === pressSlot && hit.page === pressPage) {
-                        if (pressData.isFolder === true) {
-                            const g = appGridStage.gridGeometry()
-                            const col = pressSlot % g.cols
-                            const row = Math.floor(pressSlot / g.cols)
-                            appGridStage.openFolderOriginX = appPages.x + g.gridX + (col + 0.5) * g.cellW
-                            appGridStage.openFolderOriginY = appPages.y + g.gridY + (row + 0.5) * g.cellH
-                            appGridStage.openFolderId = pressData.id || ""
-                        } else if (appGridStage.hasFolderApi) {
-                            controller.launchAppId(pressData.id || "")
-                        } else {
-                            controller.launchApp(pressPage * appGridStage.itemsPerPage + pressSlot)
-                        }
+                        appGridStage.openTile(pressData, pressSlot, mouse.button === Qt.MiddleButton || Boolean(mouse.modifiers & Qt.ControlModifier))
                     }
                 }
                 pressPage = -1
@@ -1422,34 +1485,13 @@ Item {
                 source: appGridStage.draggingItemData.iconName || "application-x-executable"
             }
 
-            Rectangle {
+            FolderPreview {
                 anchors.horizontalCenter: parent.horizontalCenter
+                container: gridRoot.container
                 width: gridDragProxy.proxyIconSize
                 height: gridDragProxy.proxyIconSize
                 visible: appGridStage.draggingItemData.isFolder === true
-                radius: container.plasmaCardRadius
-                color: container.glassSurface
-                border.width: 1
-                border.color: container.glassBorder
-
-                Grid {
-                    id: proxyMiniGrid
-                    anchors.centerIn: parent
-                    columns: 2
-                    spacing: Kirigami.Units.smallSpacing
-                    readonly property real miniSize: Math.max(12, Math.floor((parent.width - Kirigami.Units.smallSpacing * 3) / 2))
-
-                    Repeater {
-                        model: Math.min(4, (appGridStage.draggingItemData.previewIcons || []).length)
-
-                        Kirigami.Icon {
-                            required property int index
-                            width: proxyMiniGrid.miniSize
-                            height: proxyMiniGrid.miniSize
-                            source: (appGridStage.draggingItemData.previewIcons || [])[index] || "application-x-executable"
-                        }
-                    }
-                }
+                icons: appGridStage.draggingItemData.previewIcons || []
             }
 
             Text {
@@ -1468,10 +1510,15 @@ Item {
     }
 
     // Plasma-styled Folder Popup Overlay
-    FolderPopup {
-        id: folderPopupOverlay
-        container: gridRoot.container
-        appGridStage: gridRoot
+    Loader {
+        id: folderLoader
+        anchors.fill: parent
+        z: 40
+        active: false
+        sourceComponent: FolderPopup {
+            container: gridRoot.container
+            appGridStage: gridRoot
+        }
     }
 
     // Floating drag proxy when dragging an app inside/out of a folder popup
@@ -1514,12 +1561,5 @@ Item {
                 wrapMode: Text.WordWrap
             }
         }
-    }
-
-    // Frosted-glass right-click context menu for App Grid tiles & pages
-    GridContextMenu {
-        id: gridContextMenuOverlay
-        container: gridRoot.container
-        appGridStage: gridRoot
     }
 }

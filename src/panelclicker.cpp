@@ -182,6 +182,9 @@ void PanelClicker::setupConnection(int fd)
 
 void PanelClicker::dispatch()
 {
+    if (!m_ei) {
+        return; // a notification that was already on its way when the connection was closed
+    }
     const LibEi &l = libei();
     bool lost = false;
     l.dispatch(m_ei);

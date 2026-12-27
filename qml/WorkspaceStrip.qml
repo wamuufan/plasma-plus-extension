@@ -18,6 +18,9 @@ Item {
     readonly property int cols: container.effDesktopCols
     readonly property int rows: container.effDesktopRows
     readonly property bool isSideRail: container.effectiveStripSide === 3 || container.effectiveStripSide === 4
+    // KWin supports at most 25 desktops
+    readonly property bool canAdd: container.opt.ShowAddDesktopButton && !container.opt.DynamicDesktops && container.desktopCount < 25
+    readonly property bool canRemove: container.opt.ShowRemoveDesktopButtons && !container.opt.DynamicDesktops && container.desktopCount > 1
     readonly property real aspect: Math.max(1.0, targetScreen.geometry.width / Math.max(1, targetScreen.geometry.height))
     readonly property real appsShrink: container.showWorkspaceStripInApps ? container.appsProgress : 0.0
 
@@ -131,6 +134,56 @@ Item {
     opacity: container.showWorkspaceStrip ? (container.ovFactor * searchDim * appsFade) : 0.0
     visible: container.showWorkspaceStrip && opacity > 0.01
 
+    // Adds a desktop; dropping a window here moves it to the new one
+    Rectangle {
+        id: addButton
+        visible: workspaceStrip.canAdd
+        width: Math.round(Kirigami.Units.gridUnit * 1.9)
+        height: width
+        radius: Math.min(width / 2, container.plasmaCardRadius * 1.5)
+        x: workspaceStrip.isSideRail
+           ? (parent.width - width) / 2
+           : (container.workspaceStripAlignment === 2 ? -width - workspaceStrip.stripGap : parent.width + workspaceStrip.stripGap)
+        y: workspaceStrip.isSideRail
+           ? (container.workspaceStripAlignment === 2 ? -height - workspaceStrip.stripGap : parent.height + workspaceStrip.stripGap)
+           : (parent.height - height) / 2
+        color: addDrop.containsDrag ? container.accentTint : (addMouse.containsMouse ? container.glassSurfaceStrong : container.glassSurface)
+        border.width: addDrop.containsDrag ? 2 : 1
+        border.color: addDrop.containsDrag ? container.accentBorder : (addMouse.containsMouse ? container.glassBorderHover : container.glassBorder)
+        scale: addDrop.containsDrag ? 1.25 : 1.0
+        Behavior on scale { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
+
+        Kirigami.Icon {
+            anchors.centerIn: parent
+            width: Kirigami.Units.iconSizes.small
+            height: width
+            source: "list-add-symbolic"
+            isMask: true
+            color: container.sysText
+        }
+
+        MouseArea {
+            id: addMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: container.addDesktop(null)
+        }
+
+        DropArea {
+            id: addDrop
+            anchors.fill: parent
+            anchors.margins: -Kirigami.Units.smallSpacing
+            keys: ["kwin-window"]
+            onDropped: function(drop) {
+                if (drop.source) {
+                    container.addDesktop(drop.source)
+                    drop.accept(Qt.MoveAction)
+                }
+            }
+        }
+    }
+
     Repeater {
         id: wsRepeater
         model: desktopModel
@@ -152,8 +205,10 @@ Item {
             border.width: (isCurrent || wsDrop.containsDrag) ? 2 : 1
             border.color: (isCurrent || wsDrop.containsDrag)
                           ? container.accentBorder
-                          : (wsMouse.containsMouse ? container.glassBorderHover : container.glassBorder)
-            scale: wsDrop.containsDrag ? 1.12 : (wsMouse.pressed ? 0.96 : (wsMouse.containsMouse ? 1.05 : 1.0))
+                          : (hovered ? container.glassBorderHover : container.glassBorder)
+            readonly property bool hovered: wsMouse.containsMouse || removeMouse.containsMouse
+            z: hovered ? 1 : 0
+            scale: wsDrop.containsDrag ? 1.12 : (wsMouse.pressed ? 0.96 : (hovered ? 1.05 : 1.0))
 
             Behavior on scale { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
 
@@ -163,6 +218,12 @@ Item {
                 anchors.fill: parent
                 anchors.margins: 2
                 clip: true
+                // Drawn through the texture below, which can round the corners
+                visible: false
+                layer.enabled: true
+                layer.smooth: true
+                layer.textureSize: Qt.size(Math.max(1, Math.ceil(width * container.wallpaperSource.screenScale)),
+                                           Math.max(1, Math.ceil(height * container.wallpaperSource.screenScale)))
                 readonly property real areaX: expoArea.width > 0 ? expoArea.x : 0
                 readonly property real areaY: expoArea.height > 0 ? expoArea.y : 0
                 readonly property real areaW: expoArea.width > 0 ? expoArea.width : Math.max(1, targetScreen.geometry.width)
@@ -193,8 +254,16 @@ Item {
                 }
             }
 
+            Kirigami.ShadowedTexture {
+                anchors.fill: miniCanvas
+                source: miniCanvas
+                radius: Math.max(0, wsThumb.radius - 2)
+                color: "transparent"
+            }
+
             Rectangle {
                 anchors.fill: parent
+                radius: wsThumb.radius
                 color: wsDrop.containsDrag
                        ? container.accentTint
                        : Qt.alpha(container.sysBg, wsThumb.isCurrent ? 0.08 : 0.28)
@@ -203,24 +272,103 @@ Item {
             // Workspace label pill
             Rectangle {
                 id: wsLblPill
-                visible: container.showWorkspaceLabels
+                visible: container.opt.ShowWorkspaceLabels
+                z: 1
+                property bool editing: false
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: Kirigami.Units.smallSpacing
-                width: Math.min(parent.width - Kirigami.Units.largeSpacing, wsLbl.implicitWidth + Kirigami.Units.largeSpacing * 1.5)
+                width: Math.min(parent.width - Kirigami.Units.largeSpacing,
+                                (editing ? Math.max(nameLoader.implicitWidth, Kirigami.Units.gridUnit * 4) : wsLbl.implicitWidth) + Kirigami.Units.largeSpacing * 1.5)
                 height: wsLbl.implicitHeight + Kirigami.Units.smallSpacing
                 radius: container.plasmaFrameRadius
                 color: container.glassSurfaceStrong
+                border.width: editing ? 1 : 0
+                border.color: container.sysFocus
+
+                function finishEditing(save, text) {
+                    if (!editing) {
+                        return
+                    }
+                    editing = false
+                    const name = text.trim()
+                    if (save && name.length > 0 && name !== wsThumb.desktop.name) {
+                        controller.renameDesktop(String(wsThumb.desktop.id), name)
+                    }
+                    container.forceActiveFocus()
+                }
 
                 Text {
                     id: wsLbl
+                    visible: !wsLblPill.editing
                     anchors.centerIn: parent
+                    width: Math.min(implicitWidth, wsThumb.width - Kirigami.Units.largeSpacing * 2)
                     text: wsThumb.desktop.name || ("Workspace " + (wsThumb.index + 1))
+                    textFormat: Text.PlainText
                     font.family: Kirigami.Theme.smallFont.family
                     font.pointSize: Kirigami.Theme.smallFont.pointSize
                     font.bold: wsThumb.isCurrent
                     color: container.sysText
                     elide: Text.ElideRight
+                }
+
+                Loader {
+                    id: nameLoader
+                    anchors.fill: parent
+                    anchors.leftMargin: Kirigami.Units.smallSpacing
+                    anchors.rightMargin: Kirigami.Units.smallSpacing
+                    // Unloaded a moment later: the input may be the one that ended the editing
+                    active: wsLblPill.editing || unloadTimer.running
+                    visible: wsLblPill.editing
+                    Timer {
+                        id: unloadTimer
+                        interval: 1
+                    }
+                    Connections {
+                        target: wsLblPill
+                        function onEditingChanged() {
+                            unloadTimer.restart()
+                        }
+                    }
+                    onLoaded: {
+                        item.forceActiveFocus()
+                        item.selectAll()
+                    }
+                    sourceComponent: TextInput {
+                        id: wsNameInput
+                        text: wsThumb.desktop.name
+                        horizontalAlignment: TextInput.AlignHCenter
+                        verticalAlignment: TextInput.AlignVCenter
+                        font: wsLbl.font
+                        color: container.sysText
+                        selectionColor: container.sysAccent
+                        selectedTextColor: container.sysHighlightText
+                        clip: true
+                        maximumLength: 60
+                        onActiveFocusChanged: {
+                            if (!activeFocus) {
+                                wsLblPill.finishEditing(true, text)
+                            }
+                        }
+                        Keys.onPressed: function(event) {
+                            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                wsLblPill.finishEditing(true, text)
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Escape) {
+                                wsLblPill.finishEditing(false, text)
+                                event.accepted = true
+                            }
+                        }
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: container.opt.AllowDesktopRename && !wsLblPill.editing
+                    cursorShape: Qt.PointingHandCursor
+                    // Never closes the overview: this may be the first half of a double click
+                    onClicked: container.setScreenDesktop(wsThumb.desktop)
+                    onDoubleClicked: wsLblPill.editing = true
                 }
             }
 
@@ -230,10 +378,50 @@ Item {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
-                    container.setScreenDesktop(wsThumb.desktop)
                     if (controller.appsMode) {
+                        container.setScreenDesktop(wsThumb.desktop)
                         controller.closeAppsMode()
+                    } else if (wsThumb.isCurrent && container.opt.CloseOnCurrentDesktopClick) {
+                        controller.deactivate()
+                    } else {
+                        container.setScreenDesktop(wsThumb.desktop)
                     }
+                }
+            }
+
+            Rectangle {
+                id: removeButton
+                z: 2
+                visible: workspaceStrip.canRemove && wsThumb.hovered && !controller.windowDragActive && !wsLblPill.editing
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: Kirigami.Units.smallSpacing
+                width: Kirigami.Units.iconSizes.smallMedium
+                height: width
+                radius: width / 2
+                color: removeMouse.containsMouse ? container.sysAccent : container.glassSurfaceStrong
+                border.width: 1
+                border.color: container.glassBorder
+
+                Loader {
+                    anchors.centerIn: parent
+                    width: Math.round(parent.width * 0.6)
+                    height: width
+                    active: removeButton.visible
+                    sourceComponent: Kirigami.Icon {
+                        source: "window-close-symbolic"
+                        isMask: true
+                        color: removeMouse.containsMouse ? container.sysHighlightText : container.sysText
+                    }
+                }
+
+                MouseArea {
+                    id: removeMouse
+                    anchors.fill: parent
+                    enabled: parent.visible
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: controller.removeDesktop(String(wsThumb.desktop.id))
                 }
             }
 

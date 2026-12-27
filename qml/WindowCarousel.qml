@@ -43,31 +43,65 @@ Item {
     Behavior on carouselCol {
         enabled: overviewContentGroup.carouselInitialized
                  && !container.desktopGesturing
-                 && container.mainDuration > 0
+                 && container.switchDuration > 0
         NumberAnimation {
-            duration: container.mainDuration
-            easing.type: Easing.OutCubic
+            duration: container.switchDuration
+            easing.type: container.mainEasing
         }
     }
     Behavior on carouselRow {
         enabled: overviewContentGroup.carouselInitialized
                  && !container.desktopGesturing
-                 && container.mainDuration > 0
+                 && container.switchDuration > 0
         NumberAnimation {
-            duration: container.mainDuration
-            easing.type: Easing.OutCubic
+            duration: container.switchDuration
+            easing.type: container.mainEasing
         }
     }
     Component.onCompleted: carouselInitialized = true
 
+    // Heap of the current desktop, for the arrow keys
+    property var currentHeap: null
+
+    function handleKey(event) {
+        const heap = currentHeap
+        if (!heap || heap.count === 0) {
+            return false
+        }
+        switch (event.key) {
+        case Qt.Key_Left:
+            return heap.selectNextItem(WindowHeap.Direction.Left)
+        case Qt.Key_Right:
+            return heap.selectNextItem(WindowHeap.Direction.Right)
+        case Qt.Key_Up:
+            return heap.selectNextItem(WindowHeap.Direction.Up)
+        case Qt.Key_Down:
+            return heap.selectNextItem(WindowHeap.Direction.Down)
+        case Qt.Key_Home:
+            return heap.selectLastItem(WindowHeap.Direction.Left)
+        case Qt.Key_End:
+            return heap.selectLastItem(WindowHeap.Direction.Right)
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+            if (heap.selectedIndex < 0 || !heap.selectedWindow) {
+                return false
+            }
+            container.activateWindow(heap.selectedWindow)
+            return true
+        case Qt.Key_Delete:
+            if (heap.selectedIndex < 0 || !heap.selectedWindow || !heap.selectedWindow.closeable) {
+                return false
+            }
+            heap.selectedWindow.closeWindow()
+            return true
+        }
+        return false
+    }
+
     readonly property bool isCarouselMoving: Math.abs(curCoords.col - overviewContentGroup.carouselCol) > 0.005
                                              || Math.abs(curCoords.row - overviewContentGroup.carouselRow) > 0.005
                                              || container.desktopGesturing
-    onIsCarouselMovingChanged: {
-        if (container.isRealPrimaryScreen && controller.carouselAnimating !== undefined) {
-            controller.carouselAnimating = isCarouselMoving
-        }
-    }
+    onIsCarouselMovingChanged: controller.carouselAnimating = isCarouselMoving
 
     readonly property real appsTransformFactor: !controller.overviewActive
                                               ? container.effectiveAppsShrink
@@ -84,6 +118,28 @@ Item {
             y: -(overviewContentGroup.appsTransformFactor * Kirigami.Units.gridUnit * 3.5)
         }
     ]
+
+    // GNOME style: the wallpapers of the desktops, below the cards with the windows
+    Repeater {
+        model: container.wallpaperCards ? desktopModel : null
+
+        delegate: WallpaperCard {
+            required property var desktop
+            required property int index
+            readonly property var cardCoords: overviewContentGroup.container.desktopCoords(index)
+            readonly property bool isCurrent: desktop === overviewContentGroup.container.currentDesktop
+
+            container: overviewContentGroup.container
+            dx: cardCoords.col - overviewContentGroup.carouselCol
+            dy: cardCoords.row - overviewContentGroup.carouselRow
+            visible: Math.abs(dx) <= 1.5 && Math.abs(dy) <= 1.5 && Math.abs(dx) + Math.abs(dy) <= 1.6
+                     && (isCurrent || overviewContentGroup.container.showAdjacentPeeks || overviewContentGroup.isCarouselMoving)
+            cardX: overviewContentGroup.stageX + dx * overviewContentGroup.strideX
+            cardY: overviewContentGroup.stageY + dy * overviewContentGroup.strideY
+            cardWidth: overviewContentGroup.stageW
+            cardHeight: overviewContentGroup.stageH
+        }
+    }
 
     // Persistent per-desktop WindowHeap 2D carousel (keeps ExpoLayout slots frozen across switches)
     Repeater {
@@ -119,34 +175,53 @@ Item {
             property real hoverOpacity: isCurrent ? 1.0 : (cardPeekDrop.containsDrag ? 1.0 : (cardPeekMouse.containsMouse ? Math.max(0.92, peekOpacity) : peekOpacity))
             Behavior on hoverOpacity { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
 
-            visible: (isCurrent || ((container.showAdjacentPeeks || isSwitching)
-                                    && Math.abs(dx) <= 1.5
-                                    && Math.abs(dy) <= 1.5
-                                    && (Math.abs(dx) + Math.abs(dy) <= 1.6)))
-                     && (isCurrent || container.ovFactor > 0.001)
+            readonly property bool isNear: Math.abs(dx) <= 1.5 && Math.abs(dy) <= 1.5 && Math.abs(dx) + Math.abs(dy) <= 1.6
+            // Desktops out of sight get their windows once the overview is open, not while it opens
+            readonly property bool mayPopulate: isCurrent || isSwitching || (isNear && container.showAdjacentPeeks) || container.ovFactor > 0.999
+            property bool populated: false
+            onMayPopulateChanged: populated = populated || mayPopulate
+            Component.onCompleted: {
+                populated = populated || mayPopulate
+                if (isCurrent) {
+                    overviewContentGroup.currentHeap = cardHeap
+                }
+            }
+
+            // How far the card still is from its place while the overview opens
+            readonly property real entryX: container.wallpaperCards
+                                           ? dx * (overviewContentGroup.width - overviewContentGroup.strideX)
+                                           : -sideSignX * 140
+            readonly property real entryY: container.wallpaperCards
+                                           ? dy * (overviewContentGroup.height - overviewContentGroup.strideY)
+                                           : -sideSignY * 140
+
+            visible: isCurrent || ((container.showAdjacentPeeks || isSwitching) && isNear && container.ovFactor > 0.001)
             z: isCurrent ? 2 : 1
             width: overviewContentGroup.stageW
             height: overviewContentGroup.stageH
             x: overviewContentGroup.stageX
                + dx * overviewContentGroup.strideX
                + sideSignX * nudge
-               - sideSignX * (1.0 - container.ovFactor) * 140
+               + (1.0 - container.ovFactor) * entryX
             y: overviewContentGroup.stageY
                + dy * overviewContentGroup.strideY
                + sideSignY * nudge
-               - sideSignY * (1.0 - container.ovFactor) * 140
+               + (1.0 - container.ovFactor) * entryY
 
             radius: container.plasmaPopupRadius * container.ovFactor
             clip: true
-            opacity: isCurrent ? 1.0 : container.ovFactor * hoverOpacity
-            color: isCurrent
-                   ? (container.showStageFrame
-                      ? Qt.alpha(container.glassSurfaceSubtle, container.glassSurfaceSubtle.a * container.ovFactor)
-                      : "transparent")
-                   : container.glassSurfaceSubtle
+            // Cards with a wallpaper are dimmed by the tint below instead, so that nothing shines through their windows
+            opacity: isCurrent ? 1.0 : (container.wallpaperCards ? 1.0 : container.ovFactor * hoverOpacity)
+            color: container.wallpaperCards
+                   ? "transparent"
+                   : (isCurrent
+                      ? (container.opt.ShowStageFrame
+                         ? Qt.alpha(container.glassSurfaceSubtle, container.glassSurfaceSubtle.a * container.ovFactor)
+                         : "transparent")
+                      : container.glassSurfaceSubtle)
             border.width: (!isCurrent && cardPeekDrop.containsDrag)
                           ? 2
-                          : (((!isCurrent || container.showStageFrame) && container.ovFactor > 0.05) ? 1 : 0)
+                          : (((!isCurrent || container.opt.ShowStageFrame) && container.ovFactor > 0.05) ? 1 : 0)
             border.color: (!isCurrent && cardPeekDrop.containsDrag)
                           ? container.accentBorder
                           : ((!isCurrent && cardPeekMouse.containsMouse)
@@ -174,46 +249,32 @@ Item {
                 anchors.margins: Kirigami.Units.largeSpacing * 2
                 z: 1
                 enabled: workspaceCard.isCurrent && !container.searching && container.windowStageAppsFade > 0.05 && !controller.appsMode
-                model: cardWindowsModel
+                property var selectedWindow: null
+                model: workspaceCard.populated ? cardWindowsModel : null
                 organized: true
                 animationDuration: (container.ovFactor > 0.99
                                     && !controller.gestureInProgress
-                                    && !(controller.appsGestureInProgress === true)
+                                    && !controller.appsGestureInProgress
                                     && !workspaceCard.isSwitching)
                                    ? container.mainDuration
                                    : 0
                 animationEnabled: animationDuration > 0
-                padding: container.windowHeapPaddingPx
+                padding: container.opt.WindowHeapPadding
+                Component.onCompleted: container.limitWindowScale(layout)
                 onActivated: {
                     if (workspaceCard.isCurrent) {
                         controller.deactivate()
                     }
                 }
 
-                delegate: WindowHeapDelegate {
-                    id: cardThumb
+                delegate: OverviewWindow {
+                    sceneContainer: overviewContentGroup.container
                     windowHeap: cardHeap
                     layout: cardHeap.layout
                     contentItemParent: workspaceCard.usePrimaryLayer ? primaryWindowsLayer : cardClipContainer
                     partialActivationFactor: workspaceCard.isCurrent ? container.ovFactor : 1.0
-                    closeButtonVisible: workspaceCard.isCurrent && container.showWindowCloseButtons
-                    windowTitleVisible: workspaceCard.isCurrent && container.showWindowTitles
-
-                    // Smooth shrink + translucency while dragging so drop targets stay clearly visible
-                    targetScale: activeDragHandler.active ? container.opt.DragWindowScalePct / 100.0 : 1.0
-                    Behavior on targetScale {
-                        NumberAnimation {
-                            duration: container.quickDuration
-                            easing.type: Easing.OutCubic
-                        }
-                    }
-
-                    Binding {
-                        target: cardThumb.contentItem
-                        property: "opacity"
-                        value: container.opt.DragWindowOpacityPct / 100.0
-                        when: cardThumb.activeDragHandler.active
-                    }
+                    closeButtonVisible: workspaceCard.isCurrent && container.opt.ShowWindowCloseButtons
+                    windowTitleVisible: workspaceCard.isCurrent && container.opt.ShowWindowTitles
                 }
             }
 
@@ -222,6 +283,13 @@ Item {
                 property: "dragActive"
                 value: cardHeap.dragActive
                 when: workspaceCard.isCurrent
+            }
+
+            onIsCurrentChanged: {
+                cardHeap.resetSelected()
+                if (isCurrent) {
+                    overviewContentGroup.currentHeap = cardHeap
+                }
             }
 
             // Clipped layer for non-current peek cards and sliding transitions
@@ -236,8 +304,9 @@ Item {
                 anchors.fill: parent
                 z: 3
                 visible: !workspaceCard.isCurrent
-                color: cardPeekDrop.containsDrag ? container.accentTint : Qt.alpha(container.sysBg, 0.16)
-                Behavior on color { ColorAnimation { duration: container.quickDuration } }
+                radius: workspaceCard.radius
+                readonly property real dim: container.wallpaperCards ? (1.0 - workspaceCard.hoverOpacity) * container.ovFactor : 0.16
+                color: cardPeekDrop.containsDrag ? container.accentTint : Qt.alpha(container.sysBg, dim)
             }
 
             MouseArea {

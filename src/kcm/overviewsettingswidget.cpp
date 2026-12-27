@@ -1,10 +1,12 @@
 #include "overviewsettingswidget.h"
 #include "brand.h"
 
+#include <KConfig>
 #include <KConfigGroup>
 #include <KGlobalAccel>
 #include <KSharedConfig>
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDBusArgument>
 #include <QDBusConnection>
@@ -17,6 +19,7 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -420,6 +423,40 @@ OverviewSettingsWidget::Row &OverviewSettingsWidget::addDecimal(double Cfg::*mem
     return row;
 }
 
+OverviewSettingsWidget::Row &OverviewSettingsWidget::addColor(int Cfg::*member, const QString &label)
+{
+    auto *button = new QPushButton(m_form->parentWidget());
+    button->setMinimumWidth(220);
+    const auto show = [button](int color) {
+        button->setProperty("color", color);
+        if (color == OverviewConfig::kSystemColor) {
+            button->setText(QStringLiteral("From the color scheme"));
+            button->setIcon(QIcon::fromTheme(QStringLiteral("color-management")));
+            return;
+        }
+        const QColor value = QColor::fromRgb(static_cast<QRgb>(color));
+        QPixmap swatch(16, 16);
+        swatch.fill(value);
+        button->setText(value.name().toUpper());
+        button->setIcon(QIcon(swatch));
+    };
+    connect(button, &QPushButton::clicked, this, [this, button, show, label]() {
+        const int current = button->property("color").toInt();
+        const QColor initial = current == OverviewConfig::kSystemColor ? palette().highlight().color() : QColor::fromRgb(static_cast<QRgb>(current));
+        const QColor chosen = QColorDialog::getColor(initial, this, label);
+        if (chosen.isValid()) {
+            show(static_cast<int>(chosen.rgb() & 0xFFFFFF));
+            onEdited();
+        }
+    });
+    Row &row = addRow(optionKey(member), label, button);
+    row.searchText += QStringLiteral(" color");
+    row.load = [show, member](const Cfg &cfg) { show(cfg.*member); };
+    row.store = [button, member](Cfg &cfg) { cfg.*member = button->property("color").toInt(); };
+    row.isDefault = [member](const Cfg &cfg) { return cfg.*member == Cfg{}.*member; };
+    return row;
+}
+
 const char *OverviewSettingsWidget::optionKey(int Cfg::*member)
 {
     for (const auto &f : OverviewConfig::kEdgeFields) {
@@ -562,14 +599,69 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     // --- Setup -------------------------------------------------------------------------------
     addPage(tr_("Setup"), QStringLiteral("configure"));
     buildSetupPage();
+    addSection(tr_("Start from a preset"));
+    connect(addButton(tr_("GNOME Style"), QStringLiteral("preferences-desktop-virtual")), &QPushButton::clicked, this, [this]() {
+        applyPreset([](Cfg &c) {
+            c.overviewStyle = StyleWallpaperCards;
+            c.dynamicDesktops = true;
+            c.showWorkspaceStrip = true;
+            c.workspaceStripPosition = StripPosTop;
+            c.workspaceStripAlignment = AlignCenter;
+            c.showWorkspaceLabels = false;
+            c.showWorkspaceStripInApps = true;
+            c.showAdjacentPeeks = true;
+            c.searchBarPosition = SearchPosTop;
+            c.searchBarAlignment = AlignCenter;
+            c.searchBarWidthPct = 28;
+            c.appGridColumns = 8;
+            c.appGridRows = 3;
+            c.runningAppClickAction = RunningAppSwitch;
+            c.hideDockedAppsInGrid = true;
+            c.blurMode = BlurOff;
+            c.backgroundTintPct = 350;
+            c.cornerRadiusPct = 220;
+            c.edgeTopLeft = EdgeOverview;
+        });
+    });
+    connect(addButton(tr_("Minimal"), QStringLiteral("view-visible")), &QPushButton::clicked, this, [this]() {
+        applyPreset([](Cfg &c) {
+            c.overviewStyle = StyleGlass;
+            c.showWorkspaceStrip = false;
+            c.showAdjacentPeeks = false;
+            c.showStageFrame = false;
+            c.showWindowTitles = false;
+            c.searchBarPosition = SearchPosHiddenUntilTyping;
+        });
+    });
+    connect(addButton(tr_("Fast and Light"), QStringLiteral("speedometer")), &QPushButton::clicked, this, [this]() {
+        applyPreset([](Cfg &c) {
+            c.overviewStyle = StyleGlass;
+            c.animationMode = AnimationCustom;
+            c.animationMs = 140;
+            c.animationCurve = CurveSnappy;
+            c.blurMode = BlurOff;
+            c.showAdjacentPeeks = false;
+        });
+    });
+    addNote(tr_("A preset changes the options it is about and keeps the rest. Nothing is saved until you click Apply."));
+    addSection(tr_("Settings file"));
+    connect(addButton(tr_("Export Settings…"), QStringLiteral("document-export")), &QPushButton::clicked, this, &OverviewSettingsWidget::exportSettings);
+    connect(addButton(tr_("Import Settings…"), QStringLiteral("document-import")), &QPushButton::clicked, this, &OverviewSettingsWidget::importSettings);
 
     // --- Overview ----------------------------------------------------------------------------
     addPage(tr_("Overview"), QStringLiteral("preferences-system-windows"));
+    addSection(tr_("Style"));
+    addChoice(&Cfg::overviewStyle, tr_("Desktops look like"),
+              {{tr_("Glass over the blurred wallpaper"), StyleGlass}, {tr_("Cards with their wallpaper, as in GNOME"), StyleWallpaperCards}});
     addSection(tr_("Windows"));
     addCheck(&Cfg::showWindowTitles, tr_("Show window titles"));
     addCheck(&Cfg::showWindowCloseButtons, tr_("Show close buttons"));
     addCheck(&Cfg::showMinimizedWindows, tr_("Include minimized windows"));
+    addChoice(&Cfg::windowMiddleClickAction, tr_("Middle-clicking a window"),
+              {{tr_("Closes it"), MiddleClickClose}, {tr_("Minimizes it"), MiddleClickMinimize}, {tr_("Does nothing"), MiddleClickNothing}});
+    addCheck(&Cfg::windowContextMenu, tr_("Right-clicking a window opens a menu"));
     addNumber(&Cfg::windowHeapPadding, tr_("Space between windows"), px, 2);
+    addNumber(&Cfg::windowMaxScalePct, tr_("Enlarge small windows up to"), pct, 10).advanced = true;
     addCheck(&Cfg::showStageFrame, tr_("Show a frame behind the windows")).advanced = true;
     addSection(tr_("Background"));
     addChoice(&Cfg::backdropClickAction, tr_("Clicking empty space"),
@@ -591,6 +683,15 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
             &QPushButton::clicked, this, []() {
                 QProcess::startDetached(QStringLiteral("systemsettings"), {QStringLiteral("kcm_kwin_virtualdesktops")});
             });
+    addSection(tr_("Adding and removing"));
+    addCheck(&Cfg::dynamicDesktops, tr_("Always keep one empty desktop at the end"));
+    addNote(tr_("As in GNOME: a new desktop appears when the last one gets a window, and empty desktops in between are removed. This also works outside the overview and changes the number of desktops set in KDE."));
+    const auto manual = [](const Cfg &c) { return c.showWorkspaceStrip && !c.dynamicDesktops; };
+    addCheck(&Cfg::showAddDesktopButton, tr_("Show a button to add a desktop")).enabled = manual;
+    addCheck(&Cfg::showRemoveDesktopButtons, tr_("Show buttons to remove desktops")).enabled = manual;
+    addCheck(&Cfg::allowDesktopRename, tr_("Rename desktops by double-clicking their name")).enabled = [](const Cfg &c) {
+        return c.showWorkspaceStrip && c.showWorkspaceLabels;
+    };
     addSection(tr_("Neighboring desktops"));
     addCheck(&Cfg::showAdjacentPeeks, tr_("Show the edges of neighboring desktops"));
     const auto peeks = [](const Cfg &c) { return c.showAdjacentPeeks; };
@@ -612,11 +713,17 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     addNumber(&Cfg::workspaceStripScalePct, tr_("Size"), pct, 5).enabled = strip;
     addCheck(&Cfg::showWorkspaceLabels, tr_("Show desktop names")).enabled = strip;
     addCheck(&Cfg::showWorkspaceStripInApps, tr_("Keep visible in the App Grid")).enabled = strip;
+    addCheck(&Cfg::hideStripWhenSingle, tr_("Hide while there is only one desktop")).enabled = strip;
+    addCheck(&Cfg::closeOnCurrentDesktopClick, tr_("Clicking the current desktop closes the overview")).enabled = strip;
     addSection(tr_("Mouse wheel"));
     addCheck(&Cfg::overviewWheelSwitchDesktop, tr_("Switch desktops with the mouse wheel"));
-    addCheck(&Cfg::invertOverviewWheel, tr_("Reverse the wheel direction")).enabled = [](const Cfg &c) {
-        return c.overviewWheelSwitchDesktop;
-    };
+    const auto wheel = [](const Cfg &c) { return c.overviewWheelSwitchDesktop; };
+    addCheck(&Cfg::invertOverviewWheel, tr_("Reverse the wheel direction")).enabled = wheel;
+    {
+        Row &row = addNumber(&Cfg::overviewWheelCooldownMs, tr_("Pause between two switches"), ms, 20);
+        row.enabled = wheel;
+        row.advanced = true;
+    }
 
     // --- App Grid ----------------------------------------------------------------------------
     addPage(tr_("App Grid"), QStringLiteral("view-list-icons"));
@@ -633,6 +740,8 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     const auto labels = [](const Cfg &c) { return c.showAppLabels; };
     addNumber(&Cfg::appLabelScalePct, tr_("Text size"), pct, 5).enabled = labels;
     addNumber(&Cfg::appLabelLines, tr_("Lines per name"), QString(), 1).enabled = labels;
+    addNumber(&Cfg::appHoverScalePct, tr_("Size under the pointer"), pct, 1).advanced = true;
+    addCheck(&Cfg::showRunningIndicators, tr_("Mark running applications"));
     addCheck(&Cfg::hideDockedAppsInGrid, tr_("Hide applications pinned to the dock"));
     addCheck(&Cfg::appGridFreePlacement, tr_("Allow gaps between icons"));
     addSection(tr_("Pages"));
@@ -645,9 +754,16 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     addChoice(&Cfg::appGridScrollAxis, tr_("Scroll direction"),
               {{tr_("Automatic"), AutoScrollAxis}, {tr_("Left and right"), HorizontalScrollAxis}, {tr_("Up and down"), VerticalScrollAxis}}).advanced = true;
     addCheck(&Cfg::invertAppGridWheel, tr_("Reverse the scroll direction")).advanced = true;
+    addCheck(&Cfg::appGridWrapPages, tr_("Continue at the first page after the last"));
+    addNumber(&Cfg::appGridWheelCooldownMs, tr_("Pause between two page turns"), ms, 20).advanced = true;
     addNumber(&Cfg::dragPageDelayMs, tr_("Page turn delay while dragging"), ms, 20).advanced = true;
+    addNumber(&Cfg::dragStartDistance, tr_("Distance before an icon is dragged"), px, 1).advanced = true;
     addSection(tr_("Behavior"));
+    addChoice(&Cfg::runningAppClickAction, tr_("Clicking a running application"),
+              {{tr_("Switches to its window"), RunningAppSwitch}, {tr_("Starts it again"), RunningAppNewInstance}});
+    addNote(tr_("Ctrl+click and middle click always start a new instance."));
     addCheck(&Cfg::closeOnAppGridClick, tr_("Close after starting an application"));
+    addCheck(&Cfg::showAppActions, tr_("Offer application actions in the right-click menu"));
     addCheck(&Cfg::showSortPageContextMenu, tr_("Offer \"Sort this page\" in the right-click menu")).advanced = true;
     connect(addButton(tr_("Sort Everything Alphabetically…"), QStringLiteral("view-sort-ascending")),
             &QPushButton::clicked, this, &OverviewSettingsWidget::resetAppGridLayout);
@@ -667,6 +783,9 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
               {{tr_("In the center"), FolderPosCenter}, {tr_("Next to their icon"), FolderPosNearIcon}}).enabled = folders;
     addChoice(&Cfg::folderViewMode, tr_("Large folders use"),
               {{tr_("Pages"), FolderPaginated}, {tr_("Scrolling"), FolderScrollable}}).enabled = folders;
+    addChoice(&Cfg::folderPreviewGrid, tr_("Preview on the folder icon"),
+              {{tr_("4 icons"), 2}, {tr_("9 icons"), 3}}).enabled = folders;
+    addCheck(&Cfg::folderAutoName, tr_("Name new folders after their applications")).enabled = folders;
     {
         Row &row = addNumber(&Cfg::folderDimPct, tr_("Dim the grid behind an open folder"), pct, 5);
         row.enabled = folders;
@@ -685,11 +804,31 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     addCheck(&Cfg::typeToSearch, tr_("Start searching as soon as you type")).enabled = [](const Cfg &c) {
         return c.searchBarPosition == SearchPosTop || c.searchBarPosition == SearchPosBottom;
     };
+    addSection(tr_("Also search for"));
+    addCheck(&Cfg::searchWindows, tr_("Open windows")).enabled = search;
+    addCheck(&Cfg::searchSettings, tr_("System Settings pages")).enabled = search;
+    addCheck(&Cfg::searchActions, tr_("Application actions, such as \"New Private Window\"")).enabled = search;
+    addCheck(&Cfg::searchFiles, tr_("Files")).enabled = search;
+    addNote(tr_("Files are found through KDE's file index, which is turned on or off on the File Search page of the KDE settings."));
+    addCheck(&Cfg::searchCalculator, tr_("Calculations")).enabled = search;
+    addCheck(&Cfg::searchCommands, tr_("Commands")).enabled = search;
+    addChoice(&Cfg::searchWebEngine, tr_("Web search"),
+              {{tr_("Off"), WebSearchOff}, {QStringLiteral("DuckDuckGo"), WebSearchDuckDuckGo}, {QStringLiteral("Google"), WebSearchGoogle},
+               {QStringLiteral("Bing"), WebSearchBing}, {QStringLiteral("Startpage"), WebSearchStartpage}, {QStringLiteral("Brave"), WebSearchBrave}}).enabled = search;
+    addNote(tr_("Your text is only sent to the search engine when you open that result."));
     addSection(tr_("Results"));
-    addCheck(&Cfg::searchShowDescriptions, tr_("Show application descriptions")).enabled = search;
-    addCheck(&Cfg::searchHiddenApps, tr_("Find applications hidden in the menu editor")).enabled = search;
+    addCheck(&Cfg::searchRankByUsage, tr_("Show often used applications first")).enabled = search;
+    addCheck(&Cfg::searchFuzzy, tr_("Forgive a typing mistake")).enabled = search;
+    addCheck(&Cfg::searchShowDescriptions, tr_("Show descriptions")).enabled = search;
+    addCheck(&Cfg::searchHiddenApps, tr_("Find hidden applications")).enabled = search;
+    addNumber(&Cfg::searchResultScalePct, tr_("Size"), pct, 5).enabled = search;
     {
-        Row &row = addNumber(&Cfg::searchMaxResults, tr_("Maximum number of results"), QString(), 1, tr_("Unlimited"));
+        Row &row = addNumber(&Cfg::searchMaxResults, tr_("Maximum number of applications"), QString(), 1, tr_("Unlimited"));
+        row.enabled = search;
+        row.advanced = true;
+    }
+    {
+        Row &row = addNumber(&Cfg::searchSectionLimit, tr_("Maximum for each other kind"), QString(), 1);
         row.enabled = search;
         row.advanced = true;
     }
@@ -729,6 +868,9 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
         row.advanced = true;
     }
     addCheck(&Cfg::closeOnMetaNumber, tr_("Close when opening a dock application with Meta+Number"));
+    addSection(tr_("Arrow keys"));
+    addCheck(&Cfg::keyboardNavigation, tr_("Select windows and applications with the arrow keys"));
+    addNote(tr_("Enter opens the selection and Delete closes a selected window. Page Up and Page Down turn App Grid pages, or switch desktops in the overview."));
     addSection(tr_("Shortcuts"));
     connect(addButton(tr_("Open KDE Shortcut Settings…"), QStringLiteral("preferences-desktop-keyboard-shortcut")),
             &QPushButton::clicked, this, []() {
@@ -794,15 +936,25 @@ OverviewSettingsWidget::OverviewSettingsWidget(QWidget *parent)
     addChoice(&Cfg::animationMode, tr_("Speed"),
               {{tr_("As in the KDE settings"), AnimationFollowSystem}, {tr_("Custom"), AnimationCustom}});
     addNumber(&Cfg::animationMs, tr_("Duration"), ms, 10).enabled = [](const Cfg &c) { return c.animationMode == AnimationCustom; };
+    addChoice(&Cfg::animationCurve, tr_("Movement"),
+              {{tr_("Standard"), CurveStandard}, {tr_("Snappy"), CurveSnappy}, {tr_("Soft"), CurveSoft}, {tr_("Gentle"), CurveGentle}, {tr_("Even"), CurveLinear}});
+    addNumber(&Cfg::desktopSwitchAnimPct, tr_("Switching desktops, relative to that"), pct, 10).advanced = true;
+    addNumber(&Cfg::appGridAnimPct, tr_("Opening the App Grid, relative to that"), pct, 10).advanced = true;
+    addSection(tr_("Colors"));
+    addColor(&Cfg::accentColor, tr_("Accent"));
+    addColor(&Cfg::backgroundColor, tr_("Background tint color"));
     addSection(tr_("Background"));
     addChoice(&Cfg::blurMode, tr_("Wallpaper blur"),
               {{tr_("As in the KWin blur effect"), BlurFollowKWin}, {tr_("Custom"), BlurCustom}, {tr_("Off"), BlurOff}});
     addNumber(&Cfg::blurStrengthPct, tr_("Blur strength"), pct, 5).enabled = [](const Cfg &c) { return c.blurMode == BlurCustom; };
-    addNumber(&Cfg::backgroundTintPct, tr_("Background tint"), pct, 10);
+    addNumber(&Cfg::backgroundTintPct, tr_("Strength of the tint"), pct, 10);
+    addNumber(&Cfg::backgroundBrightnessPct, tr_("Wallpaper brightness"), pct, 5).advanced = true;
+    addNumber(&Cfg::backgroundSaturationPct, tr_("Wallpaper color intensity"), pct, 5).advanced = true;
     addSection(tr_("Surfaces"));
     addNumber(&Cfg::surfaceOpacityPct, tr_("Opacity"), pct, 5);
+    addNumber(&Cfg::borderOpacityPct, tr_("Borders"), pct, 10).advanced = true;
     addNumber(&Cfg::cornerRadiusPct, tr_("Corner rounding"), pct, 10);
-    addNote(tr_("Colors and fonts follow your Plasma color scheme."));
+    addNote(tr_("Everything else follows your Plasma color scheme and fonts."));
 
     // Every option must be reachable here
     QStringList keys;
@@ -893,6 +1045,52 @@ void OverviewSettingsWidget::resetAppGridLayout()
     QFile::remove(QDir::homePath() + QLatin1String(PlasmaPlusBrand::kLayoutRelPath));
     callKWinEffectsMethod(QStringLiteral("reconfigureEffect"), QString::fromLatin1(PlasmaPlusBrand::kEffectId));
     emitPlasmaPlusReloadSignal();
+}
+
+void OverviewSettingsWidget::applyPreset(const std::function<void(Cfg &)> &change)
+{
+    Cfg cfg = config();
+    change(cfg);
+    setConfig(cfg);
+    Q_EMIT changed();
+}
+
+void OverviewSettingsWidget::exportSettings()
+{
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Export Settings"),
+                                                      QDir::homePath() + QStringLiteral("/plasma-plus-settings.conf"),
+                                                      QStringLiteral("Plasma Plus settings (*.conf)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    // Start from an empty file: KConfig would keep whatever else the chosen file contains
+    if (QFileInfo::exists(path) && !QFile::remove(path)) {
+        QMessageBox::warning(this, QStringLiteral("Export Settings"), QStringLiteral("Cannot replace %1.").arg(path));
+        return;
+    }
+    KConfig file(path, KConfig::SimpleConfig);
+    KConfigGroup group(&file, QString::fromLatin1(PlasmaPlusBrand::kEffectConfigGroup));
+    OverviewConfig::saveOverviewConfig(group, config());
+    if (!file.sync()) {
+        QMessageBox::warning(this, QStringLiteral("Export Settings"), QStringLiteral("Cannot write %1.").arg(path));
+    }
+}
+
+void OverviewSettingsWidget::importSettings()
+{
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Import Settings"), QDir::homePath(),
+                                                      QStringLiteral("Plasma Plus settings (*.conf);;All files (*)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    const KConfig file(path, KConfig::SimpleConfig);
+    const KConfigGroup group = file.group(QString::fromLatin1(PlasmaPlusBrand::kEffectConfigGroup));
+    if (!group.exists()) {
+        QMessageBox::warning(this, QStringLiteral("Import Settings"), QStringLiteral("%1 does not contain Plasma Plus settings.").arg(path));
+        return;
+    }
+    setConfig(OverviewConfig::loadOverviewConfig(group));
+    Q_EMIT changed();
 }
 
 void OverviewSettingsWidget::updateVisibility()

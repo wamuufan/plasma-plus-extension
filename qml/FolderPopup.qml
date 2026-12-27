@@ -17,9 +17,19 @@ Item {
     property alias folderScrollView: folderScrollView
     property alias folderPointerArea: folderPointerArea
 
-    anchors.fill: parent
-    z: 40
-    readonly property bool isOpen: appGridStage.openFolderId !== "" && !container.searching && appGridStage.hasFolderApi
+    property bool ready: false // so that the very first folder fades in as well
+    Component.onCompleted: ready = true
+    readonly property bool isOpen: ready && appGridStage.openFolderId !== "" && !container.searching
+
+    // Scrolls to an application selected with the keyboard
+    function showIndex(index) {
+        if (container.folderViewMode === 0) {
+            folderPagesList.currentIndex = Math.floor(index / folderPopup.itemsPerFolderPage)
+        } else {
+            const top = Math.floor(index / folderPopup.folderCols) * folderPopup.cellH
+            folderScrollView.contentY = Math.max(0, Math.min(top, Math.max(folderScrollView.contentY, top + folderPopup.cellH - folderScrollView.height)))
+        }
+    }
     opacity: isOpen ? 1.0 : 0.0
     visible: opacity > 0.01
     onVisibleChanged: {
@@ -34,8 +44,12 @@ Item {
 
     Behavior on opacity { NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic } }
 
+    // Reaches the edges of the screen, not only those of the grid
     Rectangle {
-        anchors.fill: parent
+        x: -appGridStage.x
+        y: -appGridStage.y
+        width: container.width
+        height: container.height
         color: Qt.alpha(container.sysBg, container.opt.FolderDimPct / 100.0)
     }
 
@@ -52,15 +66,15 @@ Item {
 
     Rectangle {
         id: folderPopup
-        x: container.folderPopupPosition === 1
+        x: container.opt.FolderPopupPosition === 1
            ? Math.max(8, Math.min(folderPopupOverlay.width - width - 8, Math.round(appGridStage.openFolderOriginX - width / 2)))
            : Math.round((folderPopupOverlay.width - width) / 2)
-        y: container.folderPopupPosition === 1
+        y: container.opt.FolderPopupPosition === 1
            ? Math.max(8, Math.min(folderPopupOverlay.height - height - 8, Math.round(appGridStage.openFolderOriginY - height / 2)))
            : Math.round((folderPopupOverlay.height - height) / 2)
         z: 45
-        readonly property int folderCols: container.folderCols
-        readonly property int folderRows: container.folderRows
+        readonly property int folderCols: container.opt.FolderColumns
+        readonly property int folderRows: container.opt.FolderRows
         readonly property int itemsPerFolderPage: folderCols * folderRows
         readonly property int folderPageCount: Math.max(1, Math.ceil(appGridStage.openFolderApps.length / itemsPerFolderPage))
         readonly property real iconExtent: Math.round(Kirigami.Units.iconSizes.large * container.opt.FolderIconScalePct / 100.0)
@@ -78,7 +92,7 @@ Item {
         width: Math.min(appGridStage.width * 0.90, folderCols * cellW + Kirigami.Units.largeSpacing * 4)
         height: Math.min(appGridStage.height * 0.88, folderHeader.height + Kirigami.Units.largeSpacing * 5 + folderRows * cellH + dotsReserveH)
         radius: container.plasmaPopupRadius
-        color: container.glassSurfaceStrong
+        color: container.menuSurface // the grid behind it must not shine through the names
         border.width: appGridStage.folderDragOutside ? 2 : 1
         border.color: appGridStage.folderDragOutside ? container.accentBorder : container.glassBorder
         scale: folderPopupOverlay.isOpen ? 1.0 : 0.92
@@ -251,7 +265,7 @@ Item {
                                     readonly property int appIndex: folderPageDelegate.startIdx + index
                                     readonly property var appEntry: appGridStage.openFolderApps[appIndex] || ({})
                                     readonly property bool isBeingDragged: appGridStage.folderDragIndex === appIndex
-                                    readonly property bool isHovered: appGridStage.folderHoveredIndex === appIndex
+                                    readonly property bool isHovered: appGridStage.folderHoveredIndex === appIndex || appGridStage.folderKeyIndex === appIndex
                                     readonly property bool isPressedTile: folderPointerArea.pressed && folderPointerArea.pressIdx === appIndex && appGridStage.folderDragIndex < 0
 
                                     width: folderPopup.cellW
@@ -307,7 +321,7 @@ Item {
                                             width: Kirigami.Units.iconSizes.smallMedium
                                             height: Kirigami.Units.iconSizes.smallMedium
                                             radius: container.plasmaFrameRadius
-                                            visible: pagedFolderAppTile.isHovered && appGridStage.folderDragIndex < 0
+                                            visible: appGridStage.folderHoveredIndex === pagedFolderAppTile.appIndex && appGridStage.folderDragIndex < 0
                                             color: (pagedFolderAppTile.isHovered && appGridStage.folderHoveredRemoveBtn) ? container.glassPressed : container.glassSurfaceStrong
                                             border.width: 1
                                             border.color: container.glassBorder
@@ -396,7 +410,7 @@ Item {
                                 required property int index
                                 readonly property var appEntry: appGridStage.openFolderApps[index] || ({})
                                 readonly property bool isBeingDragged: appGridStage.folderDragIndex === index
-                                readonly property bool isHovered: appGridStage.folderHoveredIndex === index
+                                readonly property bool isHovered: appGridStage.folderHoveredIndex === index || appGridStage.folderKeyIndex === index
                                 readonly property bool isPressedTile: folderPointerArea.pressed && folderPointerArea.pressIdx === index && appGridStage.folderDragIndex < 0
 
                                 width: folderPopup.cellW
@@ -452,7 +466,7 @@ Item {
                                         width: Kirigami.Units.iconSizes.smallMedium
                                         height: Kirigami.Units.iconSizes.smallMedium
                                         radius: container.plasmaFrameRadius
-                                        visible: scrollFolderAppTile.isHovered && appGridStage.folderDragIndex < 0
+                                        visible: appGridStage.folderHoveredIndex === scrollFolderAppTile.index && appGridStage.folderDragIndex < 0
                                         color: (scrollFolderAppTile.isHovered && appGridStage.folderHoveredRemoveBtn) ? container.glassPressed : container.glassSurfaceStrong
                                         border.width: 1
                                         border.color: container.glassBorder
@@ -479,7 +493,7 @@ Item {
                     anchors.bottomMargin: folderPopup.dotsReserveH
                     z: 5
                     hoverEnabled: true
-                    acceptedButtons: Qt.LeftButton
+                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                     cursorShape: appGridStage.folderDragIndex >= 0
                                  ? Qt.ClosedHandCursor
                                  : (appGridStage.folderHoveredIndex >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor)
@@ -505,10 +519,20 @@ Item {
                     }
 
                     onPressed: function(mouse) {
+                        if (dragStarted) {
+                            return // another button while an icon is being dragged
+                        }
+                        const hit = appGridStage.folderHitAt(mouse.x, mouse.y)
+                        if (mouse.button === Qt.RightButton) {
+                            pressIdx = -1
+                            if (hit) {
+                                const pos = mapToItem(container, mouse.x, mouse.y)
+                                container.menu.open(pos.x, pos.y, container.appMenuEntries(appGridStage.openFolderApps[hit.idx].id))
+                            }
+                            return
+                        }
                         pressX = mouse.x
                         pressY = mouse.y
-                        dragStarted = false
-                        const hit = appGridStage.folderHitAt(mouse.x, mouse.y)
                         pressHit = hit
                         if (hit) {
                             pressIdx = hit.idx
@@ -520,10 +544,11 @@ Item {
                     }
 
                     onPositionChanged: function(mouse) {
+                        appGridStage.folderKeyIndex = -1
                         if (pressed && pressIdx >= 0) {
                             const stagePt = mapToItem(appGridStage, mouse.x, mouse.y)
                             if (!dragStarted) {
-                                if (Math.hypot(mouse.x - pressX, mouse.y - pressY) >= 10) {
+                                if ((mouse.buttons & Qt.LeftButton) && Math.hypot(mouse.x - pressX, mouse.y - pressY) >= container.opt.DragStartDistance) {
                                     dragStarted = true
                                     appGridStage.startFolderDrag(pressIdx, pressApp, stagePt.x, stagePt.y, mouse.x, mouse.y)
                                 }
@@ -538,6 +563,9 @@ Item {
                     }
 
                     onReleased: function(mouse) {
+                        if (dragStarted && (mouse.buttons & Qt.LeftButton)) {
+                            return // some other button; the drag goes on
+                        }
                         if (dragStarted) {
                             dragStarted = false
                             pressIdx = -1
@@ -545,13 +573,13 @@ Item {
                             appGridStage.finishFolderDrag()
                             return
                         }
-                        if (pressIdx >= 0 && containsMouse && appGridStage.hasFolderApi && appGridStage.openFolderId !== "") {
+                        if (pressIdx >= 0 && containsMouse && appGridStage.openFolderId !== "") {
                             const hit = appGridStage.folderHitAt(mouse.x, mouse.y)
                             if (hit && hit.idx === pressIdx) {
                                 if (appGridStage.isInsideFolderRemoveCorner(hit, mouse.x, mouse.y)) {
                                     controller.appsModel.removeAppFromFolder(appGridStage.openFolderId, pressApp.id || "", appPages.currentIndex)
                                 } else {
-                                    controller.launchAppId(pressApp.id || "")
+                                    container.openApp(pressApp.id || "", mouse.button === Qt.MiddleButton || Boolean(mouse.modifiers & Qt.ControlModifier))
                                 }
                             }
                         }

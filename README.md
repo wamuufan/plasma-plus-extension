@@ -20,8 +20,20 @@ A native, rootless KWin `SceneEffect` (`declarativescript`) powered by a pure Qt
   - Properly aligns primary/secondary displays and fractional scale factors without coordinate drift.
 - **Bilingual Locale-Aware Search & App Folders:**
   - Search across localized and English desktop entry names, group apps into custom folders, and persist custom App Grid layouts under `~/.local/share/plasma-plus-extension/`.
+- **Search for More Than Applications:**
+  - Also finds open windows, System Settings pages, application actions ("New Private Window"), files (through KDE's file index, in a separate process) and calculations; commands and a web search can be turned on.
+  - Ranks by how well the name matches and how often you use an application, ignores accents, and forgives one typing mistake.
+- **GNOME-Style Workflow:**
+  - Optional dynamic desktops: always one empty desktop at the end, none in between.
+  - Add, remove and rename desktops in the thumbnail strip; drop a window on **+** to give it a new desktop.
+  - Optional look with every desktop as a rounded card with its wallpaper.
+  - Running applications are marked in the App Grid, and clicking one switches to its window (Ctrl+click or middle click starts another).
+- **Keyboard and Menus:**
+  - Arrow keys select windows, applications and folder contents; `Enter` opens, `Delete` closes a window, `Page Up`/`Page Down` turn pages or switch desktops.
+  - Right-click menus for windows (keep above, move to desktop or screen, close) and applications (actions, pin to the task manager, folders, hide).
 - **Everything Adjustable (`plasmaplus-settings`):**
-  - Over 80 options under **System Settings → Window Management → Plasma Plus**: windows, virtual desktops, App Grid, folders, search, panels, keyboard, touchpad and appearance.
+  - Presets (GNOME Style, Minimal, Fast and Light) and export/import of all settings.
+  - Over 120 options under **System Settings → Window Management → Plasma Plus**: windows, virtual desktops, App Grid, folders, search, panels, keyboard, touchpad and appearance.
   - Search across all options, per-option reset, and rarely needed options tucked behind **Show advanced options**.
   - **Set Up Automatically** applies recommended KWin and shortcut settings; **Turn Off and Undo Setup** reverts exactly those and nothing else.
 - **Screen Edges and Hot Corners:** Choose "Plasma Plus" for any corner or edge on KDE's own Screen Edges page, or pick Overview or App Grid per corner in the Plasma Plus settings. The same corner closes it again.
@@ -38,6 +50,10 @@ plasma-extension/
 ├── qml/
 │   ├── main.qml                      # KWin SceneEffect entry point (shortcuts, gestures, SceneView)
 │   ├── OverviewScene.qml             # Per-screen scene: background, palette, input, secondary screens
+│   ├── SecondaryLayer.qml            # Windows on all other screens
+│   ├── SceneMenu.qml                 # Right-click menu
+│   ├── OverviewWindow.qml            # One window in the overview
+│   ├── WallpaperCard.qml             # Desktop wallpaper of the GNOME-style look
 │   ├── PrimaryLayer.qml              # Primary screen only (loaded on demand): lays out the parts below
 │   ├── SearchPill.qml                # Search field
 │   ├── SearchResultsPanel.qml        # Search results
@@ -45,7 +61,7 @@ plasma-extension/
 │   ├── WindowCarousel.qml            # Window heaps of all desktops
 │   ├── AppGrid.qml                   # App Grid paging and drag-and-drop
 │   ├── FolderPopup.qml               # Open folder
-│   ├── GridContextMenu.qml           # Right-click menu
+│   ├── FolderPreview.qml             # Folder icon
 │   ├── SystemPanels.qml              # Real Plasma panels and dock
 │   └── qmldir                          # org.plasmaplus.private QML module descriptor
 ├── scripts/
@@ -59,6 +75,8 @@ plasma-extension/
 │   ├── overviewconfig.h              # Shared [Effect-plasmaplus] config schema
 │   ├── overviewcontroller.h/.cpp     # QML-exposed state & gesture controller
 │   ├── panelclicker.h/.cpp           # Repeats panel clicks through KWin's EIS input interface
+│   ├── searchmodel.h/.cpp            # Search results of all kinds
+│   ├── calculator.h/.cpp             # Arithmetic in the search field
 │   ├── applistmodel.h/.cpp           # Locale-aware application & folder model
 │   ├── qmlplugin.cpp                 # QQmlExtensionPlugin (org.plasmaplus.private 1.0)
 │   └── kcm/

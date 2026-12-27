@@ -18,6 +18,7 @@ inline constexpr const char kModifierOnlyMetaCommand[] =
     "org.kde.kglobalaccel,/component/kwin,org.kde.kglobalaccel.Component,invokeShortcut,PlasmaPlusToggle";
 inline constexpr char kDataSubdir[] = "/.local/share/plasma-plus-extension";
 inline constexpr char kLayoutRelPath[] = "/.local/share/plasma-plus-extension/appgrid-layout.json";
+inline constexpr char kUsageRelPath[] = "/.local/share/plasma-plus-extension/usage.json";
 inline constexpr char kBackupRelDir[] = "/.local/share/plasma-plus-extension/backup";
 inline constexpr char kPlasmoidId[] = "org.plasmaplus.apps";
 inline constexpr char kQmlModuleUri[] = "org.plasmaplus.private";

@@ -256,10 +256,45 @@ QML_INC_FLAGS+=(
     -I"${SYSROOT}/usr/include/KF6/KConfigCore"
 )
 
+# Compile jobs run side by side; one job needs up to ~0.5 GB of memory
+MAX_JOBS="$(nproc 2>/dev/null || echo 2)"
+if (( MAX_JOBS > 8 )); then
+    MAX_JOBS=8
+fi
+JOB_PIDS=()
+
+wait_for_jobs() {
+    local pid=""
+    local failed=0
+    for pid in "${JOB_PIDS[@]}"; do
+        wait "${pid}" || failed=1
+    done
+    JOB_PIDS=()
+    if (( failed )); then
+        echo "Error: Compilation failed." >&2
+        exit 1
+    fi
+}
+
+start_job() {
+    if (( ${#JOB_PIDS[@]} >= MAX_JOBS )); then
+        wait "${JOB_PIDS[0]}" || { echo "Error: Compilation failed." >&2; exit 1; }
+        JOB_PIDS=("${JOB_PIDS[@]:1}")
+    fi
+    "$@" &
+    JOB_PIDS+=("$!")
+}
+
+PLUGIN_CXXFLAGS=(
+    -std=c++20 -O2 -fPIC -Wall -Wextra
+    -fvisibility=hidden -fvisibility-inlines-hidden
+    -DQT_NO_DEBUG -DQT_PLUGIN -DQT_NO_VERSION_TAGGING
+)
+
 echo "Running moc for ${QML_PLUGIN_SO}..."
-"${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/applistmodel.h" -o "${BUILD_DIR}/moc_applistmodel.cpp"
-"${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/panelclicker.h" -o "${BUILD_DIR}/moc_panelclicker.cpp"
-"${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/overviewcontroller.h" -o "${BUILD_DIR}/moc_overviewcontroller.cpp"
+for header in applistmodel searchmodel panelclicker overviewcontroller; do
+    "${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/${header}.h" -o "${BUILD_DIR}/moc_${header}.cpp"
+done
 "${MOC}" "${QML_INC_FLAGS[@]}" "${SRC_DIR}/qmlplugin.cpp" -o "${BUILD_DIR}/qmlplugin.moc"
 if [[ ! -s "${BUILD_DIR}/qmlplugin.moc" ]]; then
     echo "Error: moc failed to generate non-empty qmlplugin.moc" >&2
@@ -267,38 +302,49 @@ if [[ ! -s "${BUILD_DIR}/qmlplugin.moc" ]]; then
 fi
 
 echo "Compiling ${QML_PLUGIN_SO}..."
-g++ -std=c++20 -O2 -fPIC -shared \
-    -DQT_NO_DEBUG -DQT_PLUGIN -DQT_NO_VERSION_TAGGING \
-    "${QML_INC_FLAGS[@]}" \
-    "${SRC_DIR}/applistmodel.cpp" \
-    "${SRC_DIR}/panelclicker.cpp" \
-    "${SRC_DIR}/overviewcontroller.cpp" \
-    "${SRC_DIR}/qmlplugin.cpp" \
-    "${BUILD_DIR}/moc_applistmodel.cpp" \
-    "${BUILD_DIR}/moc_panelclicker.cpp" \
-    "${BUILD_DIR}/moc_overviewcontroller.cpp" \
-    "${SYS_LIBDIR}/libKF6CoreAddons.so.6" \
-    "${SYS_LIBDIR}/libKF6ConfigCore.so.6" \
-    "${SYS_LIBDIR}/libQt6Qml.so.6" \
-    "${SYS_LIBDIR}/libQt6DBus.so.6" \
-    "${SYS_LIBDIR}/libQt6Gui.so.6" \
-    "${SYS_LIBDIR}/libQt6Core.so.6" \
-    -o "${BIN_STAGE}/qml/${QML_MODULE_REL_DIR}/${QML_PLUGIN_SO}"
+QML_SOURCES=(
+    "${SRC_DIR}/applistmodel.cpp"
+    "${SRC_DIR}/calculator.cpp"
+    "${SRC_DIR}/searchmodel.cpp"
+    "${SRC_DIR}/panelclicker.cpp"
+    "${SRC_DIR}/overviewcontroller.cpp"
+    "${SRC_DIR}/qmlplugin.cpp"
+    "${BUILD_DIR}/moc_applistmodel.cpp"
+    "${BUILD_DIR}/moc_searchmodel.cpp"
+    "${BUILD_DIR}/moc_panelclicker.cpp"
+    "${BUILD_DIR}/moc_overviewcontroller.cpp"
+)
+QML_OBJECTS=()
+for source in "${QML_SOURCES[@]}"; do
+    object="${BUILD_DIR}/$(basename "${source}" .cpp).o"
+    QML_OBJECTS+=("${object}")
+    start_job g++ "${PLUGIN_CXXFLAGS[@]}" "${QML_INC_FLAGS[@]}" -c "${source}" -o "${object}"
+done
 
+TEST_LIBS=(
+    "${SYS_LIBDIR}/libKF6CoreAddons.so.6"
+    "${SYS_LIBDIR}/libKF6ConfigCore.so.6"
+    "${SYS_LIBDIR}/libQt6DBus.so.6"
+    "${SYS_LIBDIR}/libQt6Gui.so.6"
+    "${SYS_LIBDIR}/libQt6Core.so.6"
+)
 if [[ "${RUN_TESTS}" -eq 1 ]]; then
-    echo "Building and running unit tests..."
-    g++ -std=c++20 -O1 -fPIC \
-        '-DPLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR="/nonexistent/flatpak/applications"' \
-        "${QML_INC_FLAGS[@]}" \
+    TEST_CXXFLAGS=(
+        -std=c++20 -O1 -g -fPIC -D_GLIBCXX_ASSERTIONS -DQT_FORCE_ASSERTS
+        '-DPLASMAPLUS_SYSTEM_FLATPAK_APPS_DIR="/nonexistent/flatpak/applications"'
+    )
+    TEST_OBJECTS=()
+    for source in \
         "${ROOT_DIR}/tests/applistmodel_test.cpp" \
         "${SRC_DIR}/applistmodel.cpp" \
+        "${SRC_DIR}/calculator.cpp" \
+        "${SRC_DIR}/searchmodel.cpp" \
         "${BUILD_DIR}/moc_applistmodel.cpp" \
-        "${SYS_LIBDIR}/libKF6CoreAddons.so.6" \
-        "${SYS_LIBDIR}/libKF6ConfigCore.so.6" \
-        "${SYS_LIBDIR}/libQt6DBus.so.6" \
-        "${SYS_LIBDIR}/libQt6Core.so.6" \
-        -o "${BUILD_DIR}/applistmodel_test"
-    "${BUILD_DIR}/applistmodel_test"
+        "${BUILD_DIR}/moc_searchmodel.cpp"; do
+        object="${BUILD_DIR}/test_$(basename "${source}" .cpp).o"
+        TEST_OBJECTS+=("${object}")
+        start_job g++ "${TEST_CXXFLAGS[@]}" "${QML_INC_FLAGS[@]}" -c "${source}" -o "${object}"
+    done
 fi
 
 KCM_INC_FLAGS=(
@@ -347,15 +393,8 @@ KCM_LIBS+=(
     "${SYS_LIBDIR}/libQt6Core.so.6"
 )
 
-compile_kcm() {
-    local out_path="$1"
-    shift
-    g++ -std=c++20 -O2 -fPIC -shared \
-        -DQT_NO_DEBUG -DQT_PLUGIN -DQT_NO_VERSION_TAGGING \
-        "${KCM_INC_FLAGS[@]}" \
-        "$@" \
-        "${KCM_LIBS[@]}" \
-        -o "${out_path}"
+compile_kcm_object() {
+    start_job g++ "${PLUGIN_CXXFLAGS[@]}" "${KCM_INC_FLAGS[@]}" -c "$1" -o "${BUILD_DIR}/$(basename "$1" .cpp).o"
 }
 
 echo "Running moc for KCM plugins..."
@@ -363,15 +402,35 @@ echo "Running moc for KCM plugins..."
 "${MOC}" "${KCM_INC_FLAGS[@]}" "${SRC_DIR}/kcm/kcm_plasmaplus.cpp" -o "${BUILD_DIR}/kcm_plasmaplus.moc"
 "${MOC}" "${KCM_INC_FLAGS[@]}" "${SRC_DIR}/kcm/kwin_plasmaplus_config.cpp" -o "${BUILD_DIR}/kwin_plasmaplus_config.moc"
 
-echo "Compiling ${KCM_SO}..."
-compile_kcm "${BIN_STAGE}/${KCM_SO}" \
-    "${SRC_DIR}/kcm/overviewsettingswidget.cpp" \
-    "${SRC_DIR}/kcm/kcm_plasmaplus.cpp" \
-    "${BUILD_DIR}/moc_overviewsettingswidget.cpp"
+echo "Compiling ${KCM_SO} and ${EFFECT_CFG_SO}..."
+compile_kcm_object "${SRC_DIR}/kcm/overviewsettingswidget.cpp"
+compile_kcm_object "${SRC_DIR}/kcm/kcm_plasmaplus.cpp"
+compile_kcm_object "${BUILD_DIR}/moc_overviewsettingswidget.cpp"
+compile_kcm_object "${SRC_DIR}/kcm/kwin_plasmaplus_config.cpp"
+wait_for_jobs
 
-echo "Compiling ${EFFECT_CFG_SO}..."
-compile_kcm "${BIN_STAGE}/${EFFECT_CFG_SO}" \
-    "${SRC_DIR}/kcm/kwin_plasmaplus_config.cpp"
+g++ -shared \
+    "${BUILD_DIR}/overviewsettingswidget.o" \
+    "${BUILD_DIR}/kcm_plasmaplus.o" \
+    "${BUILD_DIR}/moc_overviewsettingswidget.o" \
+    "${KCM_LIBS[@]}" \
+    -o "${BIN_STAGE}/${KCM_SO}"
+g++ -shared "${BUILD_DIR}/kwin_plasmaplus_config.o" "${KCM_LIBS[@]}" -o "${BIN_STAGE}/${EFFECT_CFG_SO}"
+
+g++ -shared "${QML_OBJECTS[@]}" \
+    "${SYS_LIBDIR}/libKF6CoreAddons.so.6" \
+    "${SYS_LIBDIR}/libKF6ConfigCore.so.6" \
+    "${SYS_LIBDIR}/libQt6Qml.so.6" \
+    "${SYS_LIBDIR}/libQt6DBus.so.6" \
+    "${SYS_LIBDIR}/libQt6Gui.so.6" \
+    "${SYS_LIBDIR}/libQt6Core.so.6" \
+    -o "${BIN_STAGE}/qml/${QML_MODULE_REL_DIR}/${QML_PLUGIN_SO}"
+
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    echo "Running unit tests..."
+    g++ "${TEST_OBJECTS[@]}" "${TEST_LIBS[@]}" -o "${BUILD_DIR}/applistmodel_test"
+    "${BUILD_DIR}/applistmodel_test"
+fi
 
 clean_pkg_version() {
     local ver="$1"

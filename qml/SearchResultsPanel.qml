@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import org.plasmaplus.private 1.0
 
-// Application search results.
+// Search results, grouped by kind.
 Rectangle {
     id: searchPanel
 
@@ -25,7 +26,7 @@ Rectangle {
     property bool heightAnimReady: false
     readonly property real desiredPanelH: Math.min(maxPanelH, Math.max(Kirigami.Units.gridUnit * 6, searchResultsList.contentHeight + Kirigami.Units.largeSpacing * 3))
     onDesiredPanelHChanged: {
-        if (container.searching && container.modelFiltering && (controller.overviewActive === true) && searchResultsList.model !== null) {
+        if (container.searching && controller.overviewActive) {
             activePanelH = desiredPanelH
         }
     }
@@ -69,14 +70,16 @@ Rectangle {
     layer.smooth: true
 
     Behavior on height {
-        enabled: searchPanel.heightAnimReady && container.searching && (controller.overviewActive === true) && searchPanel.visible && container.quickDuration > 0
+        enabled: searchPanel.heightAnimReady && container.searching && controller.overviewActive && searchPanel.visible && container.quickDuration > 0
         NumberAnimation { duration: container.quickDuration; easing.type: Easing.OutCubic }
     }
 
+    readonly property real sizeScale: container.opt.SearchResultScalePct / 100.0
+
     Text {
         anchors.centerIn: parent
-        visible: container.searching && controller.appsModel.count === 0
-        text: "No matching applications"
+        visible: container.searching && controller.searchModel.count === 0
+        text: "Nothing found"
         font: Kirigami.Theme.defaultFont
         color: container.sysSubText
     }
@@ -87,19 +90,43 @@ Rectangle {
         anchors.margins: Kirigami.Units.largeSpacing * 1.5
         spacing: Kirigami.Units.smallSpacing
         clip: true
-        model: container.modelFiltering ? controller.appsModel : null
+        model: controller.searchModel
         currentIndex: 0
+        highlightMoveDuration: container.quickDuration
+        boundsBehavior: Flickable.StopAtBounds
+        // A reset selects nothing; the best result should always be ready for Enter
+        onCountChanged: {
+            if (currentIndex < 0 && count > 0) {
+                currentIndex = 0
+            }
+        }
+
+        section.property: "sectionTitle"
+        section.delegate: Text {
+            required property string section
+            width: searchResultsList.width
+            height: Math.round(Kirigami.Units.gridUnit * 1.7)
+            leftPadding: Kirigami.Units.smallSpacing * 2
+            verticalAlignment: Text.AlignVCenter
+            text: section
+            font.family: Kirigami.Theme.smallFont.family
+            font.pointSize: Kirigami.Theme.smallFont.pointSize
+            font.bold: true
+            color: container.sysSubText
+        }
 
         delegate: Rectangle {
             id: resRow
             required property int index
             required property string name
             required property string comment
-            required property string iconName
+            required property var iconSource
+            required property int kind
+            required property string appId
 
             readonly property bool isCurrent: index === searchResultsList.currentIndex
             width: searchResultsList.width
-            height: Kirigami.Units.gridUnit * 3
+            height: Math.round(Kirigami.Units.gridUnit * 3 * searchPanel.sizeScale)
             radius: container.plasmaFrameRadius
             color: isCurrent
                    ? container.accentTint
@@ -116,9 +143,9 @@ Rectangle {
                 spacing: Kirigami.Units.largeSpacing * 1.5
 
                 Kirigami.Icon {
-                    source: resRow.iconName
-                    Layout.preferredWidth: Kirigami.Units.iconSizes.medium
-                    Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                    source: resRow.iconSource
+                    Layout.preferredWidth: Math.round(Kirigami.Units.iconSizes.medium * searchPanel.sizeScale)
+                    Layout.preferredHeight: Math.round(Kirigami.Units.iconSizes.medium * searchPanel.sizeScale)
                 }
 
                 ColumnLayout {
@@ -128,8 +155,9 @@ Rectangle {
                     Text {
                         Layout.fillWidth: true
                         text: resRow.name
+                        textFormat: Text.PlainText
                         font.family: Kirigami.Theme.defaultFont.family
-                        font.pointSize: Kirigami.Theme.defaultFont.pointSize
+                        font.pointSize: Kirigami.Theme.defaultFont.pointSize * searchPanel.sizeScale
                         font.bold: true
                         color: container.sysText
                         elide: Text.ElideRight
@@ -139,10 +167,21 @@ Rectangle {
                         Layout.fillWidth: true
                         visible: text.length > 0 && container.opt.SearchShowDescriptions
                         text: resRow.comment
-                        font: Kirigami.Theme.smallFont
+                        textFormat: Text.PlainText
+                        font.family: Kirigami.Theme.smallFont.family
+                        font.pointSize: Kirigami.Theme.smallFont.pointSize * searchPanel.sizeScale
                         color: container.sysSubText
                         elide: Text.ElideRight
                     }
+                }
+
+                Rectangle {
+                    visible: container.opt.ShowRunningIndicators && resRow.kind === SearchModel.Application
+                             && container.runningApps[resRow.appId] !== undefined
+                    Layout.preferredWidth: Kirigami.Units.smallSpacing * 2
+                    Layout.preferredHeight: Kirigami.Units.smallSpacing * 2
+                    radius: height / 2
+                    color: container.sysAccent
                 }
             }
 
@@ -150,9 +189,23 @@ Rectangle {
                 id: resMouse
                 anchors.fill: parent
                 hoverEnabled: true
+                acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
-                onEntered: searchResultsList.currentIndex = resRow.index
-                onClicked: controller.launchApp(resRow.index)
+                // Not onEntered: rows that scroll below a resting pointer must not take the selection
+                onPositionChanged: searchResultsList.currentIndex = resRow.index
+                onClicked: function(mouse) {
+                    if (mouse.button !== Qt.RightButton) {
+                        container.openSearchResult(resRow.index, mouse.button === Qt.MiddleButton || (mouse.modifiers & Qt.ControlModifier))
+                        return
+                    }
+                    const pos = mapToItem(container, mouse.x, mouse.y)
+                    const result = controller.searchModel.get(resRow.index)
+                    if (resRow.appId !== "") {
+                        container.menu.open(pos.x, pos.y, container.appMenuEntries(resRow.appId))
+                    } else if (result.window) {
+                        container.openWindowMenu(result.window, pos.x, pos.y)
+                    }
+                }
             }
         }
     }

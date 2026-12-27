@@ -24,8 +24,8 @@ Item {
             windowType: KWinComponents.WindowFilterModel.Dock
         }
 
-        KWinComponents.WindowThumbnail {
-            id: panelThumb
+        Item {
+            id: panelItem
             readonly property bool isBottomPanel: (model.window.y - targetScreen.geometry.y) > (targetScreen.geometry.height * 0.5)
             readonly property bool isTopPanel: !isBottomPanel && (model.window.y - targetScreen.geometry.y) < (targetScreen.geometry.height * 0.25)
             property bool wasHiddenOnOpen: model.window.hidden === true
@@ -40,40 +40,46 @@ Item {
                      && (container.systemPanelsMode === 0
                          || (container.systemPanelsMode === 1 && !isBottomPanel)
                          || (container.systemPanelsMode === 2 && isBottomPanel))
-            wId: model.window.internalId
             x: model.window.x - targetScreen.geometry.x
-            y: (model.window.y - targetScreen.geometry.y)
-               + (slides
-                  ? (isBottomPanel
-                     ? (1.0 - container.ovFactor) * (model.window.height + Kirigami.Units.largeSpacing * 2)
-                     : (isTopPanel
-                        ? -(1.0 - container.ovFactor) * (model.window.height + Kirigami.Units.largeSpacing * 2)
-                        : 0))
-                  : 0)
+            y: model.window.y - targetScreen.geometry.y
             width: model.window.width
             height: model.window.height
-            opacity: slides ? container.ovFactor : 1.0
 
             Connections {
                 target: controller
                 function onOverviewActiveChanged() {
                     if (controller.overviewActive) {
-                        panelThumb.held = false
+                        panelItem.held = false
                     }
                 }
             }
 
+            KWinComponents.WindowThumbnail {
+                wId: model.window.internalId
+                y: panelItem.slides
+                   ? (panelItem.isBottomPanel
+                      ? (1.0 - container.ovFactor) * (panelItem.height + Kirigami.Units.largeSpacing * 2)
+                      : (panelItem.isTopPanel
+                         ? -(1.0 - container.ovFactor) * (panelItem.height + Kirigami.Units.largeSpacing * 2)
+                         : 0))
+                   : 0
+                width: panelItem.width
+                height: panelItem.height
+                opacity: panelItem.slides ? container.ovFactor : 1.0
+            }
+
             // The real panel gets no input while the scene is open: the controller closes the
-            // scene and repeats the click there.
+            // scene and repeats the click there. This area does not slide in with the thumbnail, so
+            // a click right after opening hits the panel and not the backdrop behind it.
             MouseArea {
                 anchors.fill: parent
                 acceptedButtons: Qt.AllButtons
                 onPressed: function(mouse) { mouse.accepted = true }
                 onClicked: function(mouse) {
                     mouse.accepted = true
-                    panelThumb.held = controller.requestPanelClick(
+                    panelItem.held = controller.requestPanelClick(
                         model.window, Qt.point(model.window.x + mouse.x, model.window.y + mouse.y),
-                        mouse.button, panelThumb.isBottomPanel,
+                        mouse.button, panelItem.isBottomPanel,
                         Qt.rect(targetScreen.geometry.x, targetScreen.geometry.y,
                                 targetScreen.geometry.width, targetScreen.geometry.height))
                 }

@@ -14,15 +14,15 @@ Item {
     property alias searchInput: searchPill.searchInput
     property alias searchResultsList: searchPanel.searchResultsList
     property alias appGridStage: appGridStage
+    property alias windowCarousel: overviewContentGroup
 
     anchors.fill: parent
-    visible: container.isRealPrimaryScreen
 
     MouseArea {
         anchors.fill: parent
         z: 100
         acceptedButtons: Qt.NoButton
-        enabled: container.overviewWheelSwitchDesktop && !controller.appsMode && container.appsProgress < 0.05 && !container.searching
+        enabled: container.opt.OverviewWheelSwitchDesktop && !controller.appsMode && container.appsProgress < 0.05 && !container.searching
         onWheel: function(wheel) { container.handleOverviewDesktopWheel(wheel) }
     }
 
@@ -123,9 +123,7 @@ Item {
     Connections {
         target: overviewContentGroup
         function onDragActiveChanged() {
-            if (primaryLayer.controller.windowDragActive !== undefined) {
-                primaryLayer.controller.windowDragActive = overviewContentGroup.dragActive
-            }
+            primaryLayer.controller.windowDragActive = overviewContentGroup.dragActive
         }
     }
 

@@ -13,14 +13,14 @@ Rectangle {
     property alias searchInput: searchInput
     readonly property Item searchResultsList: primaryLayer.searchResultsList
 
-    x: container.searchBarAlignment === 1
+    x: container.opt.SearchBarAlignment === 1
        ? primaryLayer.searchLeftReserved
-       : (container.searchBarAlignment === 2
+       : (container.opt.SearchBarAlignment === 2
           ? (primaryLayer.width - primaryLayer.searchRightReserved - width)
           : (primaryLayer.searchLeftReserved + Math.round((primaryLayer.searchAvailW - width) / 2)))
     y: primaryLayer.searchY
        + ((1.0 - container.ovFactor) * (primaryLayer.searchAtBottom ? Kirigami.Units.gridUnit * 2 : -Kirigami.Units.gridUnit * 2))
-    width: Math.min(primaryLayer.searchAvailW, Math.max(Kirigami.Units.gridUnit * 14, Math.round(primaryLayer.searchAvailW * container.searchBarWidthFraction)))
+    width: Math.min(primaryLayer.searchAvailW, Math.max(Kirigami.Units.gridUnit * 14, Math.round(primaryLayer.searchAvailW * container.opt.SearchBarWidthPct / 100.0)))
     height: primaryLayer.searchHeight
     radius: container.plasmaFrameRadius
     z: 20
@@ -83,13 +83,8 @@ Rectangle {
                     controller.searchText = text
                     searchResultsList.currentIndex = 0
                 }
-                Keys.onReturnPressed: container.launchCurrentSearchResult()
-                Keys.onEnterPressed: container.launchCurrentSearchResult()
-                Keys.onDownPressed: {
-                    searchResultsList.currentIndex = Math.min(controller.appsModel.count - 1, searchResultsList.currentIndex + 1)
-                }
-                Keys.onUpPressed: {
-                    searchResultsList.currentIndex = Math.max(0, searchResultsList.currentIndex - 1)
+                Keys.onPressed: function(event) {
+                    event.accepted = !container.menu.isOpen && container.searching && container.handleSearchKey(event)
                 }
             }
         }

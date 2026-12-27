@@ -14,6 +14,7 @@ public:
     {
         Q_ASSERT(QLatin1String(uri) == QLatin1String(PlasmaPlusBrand::kQmlModuleUri));
         qmlRegisterType<OverviewController>(uri, 1, 0, "OverviewController");
+        qmlRegisterUncreatableType<SearchModel>(uri, 1, 0, "SearchModel", QStringLiteral("Provided by OverviewController"));
     }
 };
 

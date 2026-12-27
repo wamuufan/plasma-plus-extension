@@ -88,6 +88,7 @@ private:
     Row &addChoice(int Cfg::*member, const QString &label, const QList<Choice> &choices);
     Row &addNumber(int Cfg::*member, const QString &label, const QString &suffix, int step, const QString &zeroText = QString());
     Row &addDecimal(double Cfg::*member, const QString &label, double displayFactor, const QString &suffix, double step, int decimals);
+    Row &addColor(int Cfg::*member, const QString &label);
     static const char *optionKey(int Cfg::*member);
     static const OverviewConfig::IntField *intField(int Cfg::*member);
     void keepWheelForScrolling(QWidget *widget);
@@ -97,6 +98,9 @@ private:
     void updateRowStates();
     void onEdited();
     void resetAppGridLayout();
+    void applyPreset(const std::function<void(Cfg &)> &change);
+    void exportSettings();
+    void importSettings();
     void applyQuickSetup();
     void restoreStockDefaults();
 

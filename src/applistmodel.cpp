@@ -33,6 +33,7 @@
 #include <QUuid>
 #include <QXmlStreamReader>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -168,9 +169,163 @@ QString kmenueditMenuPath()
 
 QString foldForSearch(const QString &input, const QLocale &locale)
 {
-    QString s = locale.toLower(input);
-    s.remove(QChar(0x0307)); // Remove combining dot above from U+0130 -> i + U+0307
-    return s;
+    // Without accents, so that "goruntu" finds "Görüntü". This also removes the combining dot that
+    // lowercasing U+0130 leaves behind. The dotless i has no decomposition and is replaced by hand.
+    const QString decomposed = locale.toLower(input).normalized(QString::NormalizationForm_KD);
+    QString out;
+    out.reserve(decomposed.size());
+    for (const QChar c : decomposed) {
+        if (c == QChar(0x0131)) {
+            out.append(QLatin1Char('i'));
+        } else if (c.category() != QChar::Mark_NonSpacing) {
+            out.append(c);
+        }
+    }
+    return out;
+}
+
+// Escape sequences of string values in .desktop files. The quoting of Exec is a second, separate layer.
+QString unescapeValue(const QString &value)
+{
+    if (!value.contains(QLatin1Char('\\'))) {
+        return value;
+    }
+    QString out;
+    out.reserve(value.size());
+    for (qsizetype i = 0; i < value.size(); ++i) {
+        const QChar c = value.at(i);
+        if (c != QLatin1Char('\\') || i + 1 >= value.size()) {
+            out.append(c);
+            continue;
+        }
+        const QChar next = value.at(++i);
+        switch (next.unicode()) {
+        case u's':
+            out.append(QLatin1Char(' '));
+            break;
+        case u'n':
+            out.append(QLatin1Char('\n'));
+            break;
+        case u't':
+            out.append(QLatin1Char('\t'));
+            break;
+        case u'r':
+            out.append(QLatin1Char('\r'));
+            break;
+        case u'\\':
+            out.append(QLatin1Char('\\'));
+            break;
+        default:
+            out.append(c);
+            out.append(next);
+        }
+    }
+    return out;
+}
+
+// Splits on everything that is not a letter or digit
+QStringList splitWords(const QString &text)
+{
+    QStringList words;
+    qsizetype start = -1;
+    for (qsizetype i = 0; i <= text.size(); ++i) {
+        const bool inWord = i < text.size() && text.at(i).isLetterOrNumber();
+        if (inWord && start < 0) {
+            start = i;
+        } else if (!inWord && start >= 0) {
+            words.append(text.mid(start, i - start));
+            start = -1;
+        }
+    }
+    return words;
+}
+
+bool containsWordStart(const QString &text, const QString &needle)
+{
+    for (qsizetype pos = text.indexOf(needle); pos >= 0; pos = text.indexOf(needle, pos + 1)) {
+        if (pos == 0 || !text.at(pos - 1).isLetterOrNumber()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// "vsc" for "visual studio code"
+bool matchesInitials(const QStringList &nameWords, const QString &needle)
+{
+    if (needle.size() < 2 || nameWords.size() < needle.size()) {
+        return false;
+    }
+    for (qsizetype i = 0; i < needle.size(); ++i) {
+        if (nameWords.at(i).at(0) != needle.at(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True if the start of word differs from needle by one typo: a wrong, missing, extra or swapped letter
+bool startsWithTypo(const QString &word, const QString &needle)
+{
+    const qsizetype n = needle.size();
+    qsizetype same = 0;
+    while (same < n && same < word.size() && word.at(same) == needle.at(same)) {
+        ++same;
+    }
+    if (same == 0) {
+        return false; // the first letter has to be right, or far too much would match
+    }
+    if (same == n) {
+        return true;
+    }
+    const QStringView restNeedle = QStringView(needle).mid(same);
+    const QStringView restWord = QStringView(word).mid(same);
+    return restWord.mid(1).startsWith(restNeedle.mid(1)) // wrong letter
+        || restWord.mid(1).startsWith(restNeedle) // missing letter
+        || restWord.startsWith(restNeedle.mid(1)) // extra letter
+        || (restNeedle.size() > 1 && restWord.size() > 1 && restWord.at(0) == restNeedle.at(1)
+            && restWord.at(1) == restNeedle.at(0) && restWord.mid(2).startsWith(restNeedle.mid(2))); // swapped
+}
+
+// Scores of the different kinds of matches. Usage only decides between matches of the same kind.
+enum MatchScore {
+    MatchTypo = 100,
+    MatchAnywhere = 200,
+    MatchKeyword = 300,
+    MatchInName = 400,
+    MatchInitials = 500,
+    MatchAllWords = 600,
+    MatchWordStart = 700,
+    MatchNameStart = 800,
+    MatchExact = 900,
+};
+
+int scoreName(const QString &name, const QString &needle, const QStringList &words)
+{
+    if (name.isEmpty()) {
+        return 0;
+    }
+    if (name == needle) {
+        return MatchExact;
+    }
+    if (name.startsWith(needle)) {
+        return MatchNameStart;
+    }
+    if (containsWordStart(name, needle)) {
+        return MatchWordStart;
+    }
+    if (words.size() > 1 && std::all_of(words.cbegin(), words.cend(), [&name](const QString &word) {
+            return containsWordStart(name, word);
+        })) {
+        return MatchAllWords;
+    }
+    if (matchesInitials(splitWords(name), needle)) {
+        return MatchInitials;
+    }
+    if (needle.size() > 1 && name.contains(needle)) {
+        return MatchInName;
+    }
+    return 0;
 }
 
 void appendLocaleVariants(const QString &rawLocale, QStringList &out)
@@ -262,18 +417,61 @@ AppListModel::AppListModel(QObject *parent)
     , m_watcher(new QFileSystemWatcher(this))
     , m_reloadTimer(new QTimer(this))
     , m_hiddenAppsTimer(new QTimer(this))
+    , m_saveTimer(new QTimer(this))
 {
     m_reloadTimer->setSingleShot(true);
     m_reloadTimer->setInterval(250);
-    connect(m_reloadTimer, &QTimer::timeout, this, &AppListModel::reloadAsync);
+    connect(m_reloadTimer, &QTimer::timeout, this, [this]() {
+        reloadAsync();
+    });
 
     m_hiddenAppsTimer->setSingleShot(true);
     m_hiddenAppsTimer->setInterval(250);
     connect(m_hiddenAppsTimer, &QTimer::timeout, this, &AppListModel::refreshHiddenApps);
 
+    // Saving waits for the disk, which must never hold up the compositor. Dragging can also change
+    // the layout many times a second, so changes are collected first.
+    m_writer.setMaxThreadCount(1);
+    m_saveTimer->setSingleShot(true);
+    m_saveTimer->setInterval(200);
+    connect(m_saveTimer, &QTimer::timeout, this, &AppListModel::writePendingLayout);
+
     // The owner applies the grid settings first and then calls reload(). Loading here would
     // paginate a saved layout with the default page size and scramble larger grids.
     setupWatchers();
+}
+
+AppListModel::~AppListModel()
+{
+    flushPendingWrites();
+}
+
+void AppListModel::writeInBackground(const QString &path, const QByteArray &data)
+{
+    m_writer.start([path, data]() {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::path(QFileInfo(path).absolutePath().toUtf8().constData()), ec);
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+            qWarning("Plasma Plus: cannot write %s", qPrintable(path));
+        }
+    });
+}
+
+void AppListModel::writePendingLayout()
+{
+    m_saveTimer->stop();
+    if (!m_pendingLayout.isEmpty()) {
+        writeInBackground(layoutFilePath(), m_pendingLayout);
+        m_pendingLayout.clear();
+    }
+}
+
+void AppListModel::flushPendingWrites()
+{
+    writePendingLayout();
+    m_writer.waitForDone();
 }
 
 void AppListModel::ensureConfigWatch()
@@ -382,63 +580,49 @@ void AppListModel::setFilterText(const QString &text)
     }
     m_filterText = text;
     Q_EMIT filterTextChanged();
-    rebuildFiltered();
+    beginResetModel();
+    updateFilteredIndices();
+    endResetModel();
+    Q_EMIT countChanged();
 }
 
-void AppListModel::setSearchOptions(int maxResults, bool includeHidden)
+void AppListModel::setSearchOptions(const SearchOptions &options)
 {
-    if (m_searchMaxResults == maxResults && m_searchHiddenApps == includeHidden) {
+    if (m_searchOptions == options) {
         return;
     }
-    m_searchMaxResults = maxResults;
-    m_searchHiddenApps = includeHidden;
+    m_searchOptions = options;
     if (!m_filterText.isEmpty()) {
-        rebuildFiltered();
+        beginResetModel();
+        updateFilteredIndices();
+        endResetModel();
+        Q_EMIT countChanged();
     }
 }
 
-void AppListModel::setHideDockedApps(bool hide)
+AppListModel::GridOptions AppListModel::gridOptions() const
 {
-    if (m_hideDockedApps == hide) {
+    return {m_hideDockedApps, m_maxItemsPerPage, m_freePlacement, m_foldersDisabled, m_autoNameFolders};
+}
+
+void AppListModel::setGridOptions(const GridOptions &options)
+{
+    GridOptions wanted = options;
+    wanted.maxItemsPerPage = qMax(1, wanted.maxItemsPerPage);
+    GridOptions current = gridOptions();
+    if (current == wanted) {
         return;
     }
-    m_hideDockedApps = hide;
-    loadDockedAppIds();
-    relayout();
-}
+    current.autoNameFolders = wanted.autoNameFolders; // does not affect the layout
+    const bool relayout = !(current == wanted);
 
-void AppListModel::setMaxItemsPerPage(int count)
-{
-    const int clamped = qMax(1, count);
-    if (m_maxItemsPerPage == clamped) {
-        return;
-    }
-    m_maxItemsPerPage = clamped;
-    relayout();
-}
-
-void AppListModel::setFreePlacement(bool free)
-{
-    if (m_freePlacement == free) {
-        return;
-    }
-    m_freePlacement = free;
-    relayout();
-}
-
-void AppListModel::setFoldersDisabled(bool disabled)
-{
-    if (m_foldersDisabled == disabled) {
-        return;
-    }
-    m_foldersDisabled = disabled;
-    relayout();
-}
-
-void AppListModel::relayout()
-{
+    m_hideDockedApps = wanted.hideDockedApps;
+    m_maxItemsPerPage = wanted.maxItemsPerPage;
+    m_freePlacement = wanted.freePlacement;
+    m_foldersDisabled = wanted.foldersDisabled;
+    m_autoNameFolders = wanted.autoNameFolders;
     // Re-paginate from the saved layout, not from pages already split for the previous settings.
-    if (m_loaded) {
+    if (relayout && m_loaded) {
         loadAndReconcileLayout();
     }
 }
@@ -464,6 +648,16 @@ void AppListModel::parseDesktopFile(const QString &filePath,
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return;
     }
+
+    struct ActionGroup {
+        AppAction action;
+        QString cName;
+        int nameRank = std::numeric_limits<int>::max();
+    };
+    QHash<QString, ActionGroup> actionGroups;
+    ActionGroup *currentAction = nullptr; // set while inside a [Desktop Action ...] group
+    QStringList actionOrder;
+    QString qtPlatforms;
 
     bool inDesktopEntry = false;
     bool isApp = false;
@@ -498,9 +692,14 @@ void AppListModel::parseDesktopFile(const QString &filePath,
         }
         if (line.startsWith(QLatin1Char('['))) {
             inDesktopEntry = (line == QStringLiteral("[Desktop Entry]"));
+            currentAction = nullptr;
+            constexpr QLatin1String actionPrefix("[Desktop Action ");
+            if (line.startsWith(actionPrefix) && line.endsWith(QLatin1Char(']'))) {
+                currentAction = &actionGroups[line.mid(actionPrefix.size(), line.size() - actionPrefix.size() - 1)];
+            }
             continue;
         }
-        if (!inDesktopEntry) {
+        if (!inDesktopEntry && !currentAction) {
             continue;
         }
 
@@ -509,7 +708,25 @@ void AppListModel::parseDesktopFile(const QString &filePath,
             continue;
         }
         const QString key = line.left(eq).trimmed();
-        const QString value = line.mid(eq + 1).trimmed();
+        const QString value = unescapeValue(line.mid(eq + 1).trimmed());
+
+        if (currentAction) {
+            // No other group is added while this one is read, so the pointer into the hash stays valid
+            if (key == QLatin1String("Name")) {
+                currentAction->cName = value;
+            } else if (key == QLatin1String("Icon")) {
+                currentAction->action.iconName = value;
+            } else if (key == QLatin1String("Exec")) {
+                currentAction->action.execLine = value;
+            } else if (key.startsWith(QLatin1String("Name[")) && key.endsWith(QLatin1Char(']'))) {
+                const int rank = scan.localePrefs.indexOf(key.mid(5, key.size() - 6));
+                if (rank >= 0 && rank < currentAction->nameRank) {
+                    currentAction->nameRank = rank;
+                    currentAction->action.name = value;
+                }
+            }
+            continue;
+        }
 
         if (key == QStringLiteral("Type")) {
             isApp = (value == QStringLiteral("Application"));
@@ -542,6 +759,14 @@ void AppListModel::parseDesktopFile(const QString &filePath,
             entry.execLine = value;
         } else if (key == QStringLiteral("Path")) {
             entry.workingDir = value;
+        } else if (key == QStringLiteral("StartupWMClass")) {
+            entry.wmClass = value;
+        } else if (key == QStringLiteral("Categories")) {
+            entry.categories = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("Actions")) {
+            actionOrder = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("X-KDE-OnlyShowOnQtPlatforms")) {
+            qtPlatforms = value;
         } else if (key == QStringLiteral("Terminal")) {
             entry.terminal = (value.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
         } else {
@@ -591,7 +816,13 @@ void AppListModel::parseDesktopFile(const QString &filePath,
         return;
     }
 
-    if (isNoDisplay && !(isUserOverrideDir && byId.contains(desktopId))) {
+    // System Settings installs a hidden launcher for each of its pages
+    const bool isSettingsPage = isNoDisplay && hasValidAppFields
+        && (entry.execLine.startsWith(QLatin1String("systemsettings kcm_"))
+            || entry.execLine.startsWith(QLatin1String("kcmshell6 kcm_")))
+        && (qtPlatforms.isEmpty() || qtPlatforms.contains(QLatin1String("wayland")));
+
+    if (!isSettingsPage && isNoDisplay && !(isUserOverrideDir && byId.contains(desktopId))) {
         // Native NoDisplay=true helper or user-only NoDisplay=true entry with no visible counterpart.
         byId.remove(desktopId);
         userNoDisplayIds.remove(desktopId);
@@ -605,6 +836,20 @@ void AppListModel::parseDesktopFile(const QString &filePath,
     if (hasValidAppFields) {
         if (entry.iconName.isEmpty()) {
             entry.iconName = QStringLiteral("application-x-executable");
+        }
+        for (const QString &actionId : std::as_const(actionOrder)) {
+            const auto it = actionGroups.constFind(actionId);
+            if (it == actionGroups.cend() || it->action.execLine.isEmpty()) {
+                continue;
+            }
+            AppAction action = it->action;
+            if (action.name.isEmpty()) {
+                action.name = it->cName;
+            }
+            if (!action.name.isEmpty()) {
+                action.nameFolded = foldForSearch(action.name, scan.locale);
+                entry.actions.append(action);
+            }
         }
 
         entry.nameFolded = foldForSearch(entry.name, scan.locale);
@@ -628,6 +873,10 @@ void AppListModel::parseDesktopFile(const QString &filePath,
         addPart(desktopId);
         entry.searchBlob = foldForSearch(searchParts.join(QLatin1Char(' ')), scan.locale);
 
+        if (isSettingsPage) {
+            scan.settingsById.insert(desktopId, entry);
+            return;
+        }
         byId.insert(desktopId, entry);
     }
 
@@ -655,11 +904,12 @@ void AppListModel::reload()
     ++m_scanGeneration; // Drop any older scan still running on a worker thread
     DesktopScan scan = prepareScan();
     runScan(scan);
-    applyScan(scan);
+    applyScan(scan, true);
 }
 
-void AppListModel::reloadAsync()
+void AppListModel::reloadAsync(bool rereadLayout)
 {
+    m_rereadLayout = m_rereadLayout || rereadLayout; // also kept if this scan replaces a running one
     const int generation = ++m_scanGeneration;
     auto scan = std::make_shared<DesktopScan>(prepareScan());
     const QPointer<AppListModel> self(this);
@@ -669,7 +919,7 @@ void AppListModel::reloadAsync()
             QCoreApplication::instance(),
             [self, scan, generation]() {
                 if (self && self->m_scanGeneration == generation) {
-                    self->applyScan(*scan);
+                    self->applyScan(*scan, self->m_rereadLayout);
                 }
             },
             Qt::QueuedConnection);
@@ -698,6 +948,7 @@ void AppListModel::runScan(DesktopScan &scan)
             continue;
         }
         const QString cleanDir = QDir::cleanPath(dirPath);
+        scan.watchDirs.append(cleanDir);
         const bool isUserOverrideDir = (cleanDir == userAppsDir || cleanDir == flatpakUser);
         QDirIterator it(dirPath, {QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
         while (it.hasNext()) {
@@ -706,40 +957,77 @@ void AppListModel::runScan(DesktopScan &scan)
             parseDesktopFile(filePath, desktopId, isUserOverrideDir, scan);
         }
     }
+
+    // Our own settings page has no launcher of its own
+    AppEntry own;
+    own.id = QStringLiteral("kcm_plasmaplus.desktop");
+    own.name = QString::fromLatin1(PlasmaPlusBrand::kDisplayName);
+    own.comment = QStringLiteral("Overview and App Grid settings");
+    own.iconName = QStringLiteral("preferences-system-windows");
+    own.execLine = QStringLiteral("systemsettings ") + QString::fromLatin1(PlasmaPlusBrand::kKcmId);
+    own.nameFolded = foldForSearch(own.name, scan.locale);
+    own.searchBlob = foldForSearch(own.name + QStringLiteral(" overview app grid ") + own.comment, scan.locale);
+    scan.settingsById.insert(own.id, own);
 }
 
-void AppListModel::applyScan(const DesktopScan &scan)
+void AppListModel::applyScan(const DesktopScan &scan, bool rereadLayout)
 {
+    m_rereadLayout = false;
     m_localePrefs = scan.localePrefs;
     m_activeLocale = scan.locale;
-    m_userNoDisplayHiddenIds = scan.userNoDisplayIds;
-
-    m_allApps.clear();
-    m_allApps.reserve(scan.byId.size());
-    for (auto it = scan.byId.cbegin(); it != scan.byId.cend(); ++it) {
-        m_allApps.append(it.value());
-    }
 
     QCollator collator(m_activeLocale);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
-    std::sort(m_allApps.begin(), m_allApps.end(), [&collator](const AppEntry &a, const AppEntry &b) {
-        return collator.compare(a.name, b.name) < 0;
-    });
+    const auto sorted = [&collator](const QHash<QString, AppEntry> &entries) {
+        QVector<AppEntry> list(entries.cbegin(), entries.cend());
+        std::sort(list.begin(), list.end(), [&collator](const AppEntry &a, const AppEntry &b) {
+            const int order = collator.compare(a.name, b.name);
+            return order != 0 ? order < 0 : a.id < b.id;
+        });
+        return list;
+    };
+    const QVector<AppEntry> apps = sorted(scan.byId);
+    m_settingsPages = sorted(scan.settingsById);
 
+    for (const QString &dir : scan.watchDirs) {
+        if (!m_watcher->directories().contains(dir)) {
+            m_watcher->addPath(dir);
+        }
+    }
+
+    // Package managers touch these directories for many reasons. Leave the grid alone if nothing in
+    // it changed, instead of rebuilding every tile.
+    if (m_loaded && !rereadLayout && apps == m_allApps && scan.userNoDisplayIds == m_userNoDisplayHiddenIds) {
+        refreshHiddenApps();
+        return;
+    }
+
+    // The rows point into m_allApps, so both have to change inside one model reset
+    beginResetModel();
+    m_allApps = apps;
+    m_userNoDisplayHiddenIds = scan.userNoDisplayIds;
     m_appIndexById.clear();
     m_appIdLowerToCanonical.clear();
+    m_appIdByWmClass.clear();
     m_appIndexById.reserve(m_allApps.size());
     m_appIdLowerToCanonical.reserve(m_allApps.size());
     for (int i = 0; i < m_allApps.size(); ++i) {
-        const QString &id = m_allApps.at(i).id;
-        m_appIndexById.insert(id, i);
-        m_appIdLowerToCanonical.insert(id.toLower(), id);
+        const AppEntry &app = m_allApps.at(i);
+        m_appIndexById.insert(app.id, i);
+        m_appIdLowerToCanonical.insert(app.id.toLower(), app.id);
+        if (!app.wmClass.isEmpty()) {
+            m_appIdByWmClass.insert(app.wmClass.toLower(), app.id);
+        }
     }
 
+    loadUsage();
     loadDockedAppIds();
     loadMenuHiddenAppIds();
     ensureConfigWatch();
-    rebuildFiltered();
+    updateFilteredIndices();
+    endResetModel();
+    Q_EMIT countChanged();
+
     m_loaded = true;
     loadAndReconcileLayout();
 }
@@ -758,41 +1046,174 @@ void AppListModel::refreshHiddenApps()
     }
 }
 
-void AppListModel::rebuildFiltered()
+// Call between beginResetModel() and endResetModel()
+void AppListModel::updateFilteredIndices()
 {
-    beginResetModel();
     m_filteredIndices.clear();
-
-    const QString needle = foldForSearch(m_filterText.trimmed(), m_activeLocale);
-    if (needle.isEmpty()) {
+    if (m_filterText.trimmed().isEmpty()) {
         m_filteredIndices.reserve(m_allApps.size());
         for (int i = 0; i < m_allApps.size(); ++i) {
             m_filteredIndices.append(i);
         }
-    } else {
-        // Prioritize prefix matches on localized or fallback Name before general substring matches
-        QVector<int> secondary;
-        for (int i = 0; i < m_allApps.size(); ++i) {
-            const AppEntry &app = m_allApps.at(i);
-            // Pinned apps stay searchable; only entries the user hid in the menu are affected
-            if (!m_searchHiddenApps && (m_menuHiddenAppIds.contains(app.id) || m_userNoDisplayHiddenIds.contains(app.id))) {
-                continue;
-            }
-            if (app.nameFolded.startsWith(needle)
-                || (!app.cNameFolded.isEmpty() && app.cNameFolded.startsWith(needle))) {
-                m_filteredIndices.append(i);
-            } else if (app.searchBlob.contains(needle)) {
-                secondary.append(i);
-            }
-        }
-        m_filteredIndices.append(secondary);
-        if (m_searchMaxResults > 0 && m_filteredIndices.size() > m_searchMaxResults) {
-            m_filteredIndices.resize(m_searchMaxResults);
+        return;
+    }
+    const QVector<SearchHit> hits = searchApps(m_filterText);
+    m_filteredIndices.reserve(hits.size());
+    for (const SearchHit &hit : hits) {
+        m_filteredIndices.append(hit.index);
+    }
+}
+
+QString AppListModel::foldText(const QString &text) const
+{
+    return foldForSearch(text, m_activeLocale);
+}
+
+int AppListModel::scoreText(const QString &foldedText, const QString &foldedNeedle) const
+{
+    return scoreName(foldedText, foldedNeedle, splitWords(foldedNeedle));
+}
+
+int AppListModel::scoreEntry(const AppEntry &entry, const QString &needle, const QStringList &words) const
+{
+    const int name = qMax(scoreName(entry.nameFolded, needle, words), scoreName(entry.cNameFolded, needle, words));
+    if (name > 0) {
+        return name;
+    }
+    if (needle.size() < 2) {
+        return 0; // a single letter occurs in nearly every description
+    }
+    const auto inBlob = [&entry](const QString &word) { return containsWordStart(entry.searchBlob, word); };
+    if (containsWordStart(entry.searchBlob, needle) || (!words.isEmpty() && std::all_of(words.cbegin(), words.cend(), inBlob))) {
+        return MatchKeyword;
+    }
+    if (entry.searchBlob.contains(needle)) {
+        return MatchAnywhere;
+    }
+    if (m_searchOptions.fuzzy && words.size() == 1 && needle.size() >= 4) {
+        const QStringList nameWords = splitWords(entry.nameFolded);
+        if (std::any_of(nameWords.cbegin(), nameWords.cend(), [&needle](const QString &word) { return startsWithTypo(word, needle); })) {
+            return MatchTypo;
         }
     }
+    return 0;
+}
 
-    endResetModel();
-    Q_EMIT countChanged();
+bool AppListModel::isUserHidden(const QString &appId) const
+{
+    return m_menuHiddenAppIds.contains(appId) || m_userNoDisplayHiddenIds.contains(appId) || m_layoutHiddenIds.contains(appId);
+}
+
+QVector<SearchHit> AppListModel::searchApps(const QString &text) const
+{
+    const QString needle = foldForSearch(text.trimmed(), m_activeLocale);
+    if (needle.isEmpty()) {
+        return {};
+    }
+    const QStringList words = splitWords(needle);
+
+    struct Ranked {
+        SearchHit hit;
+        double usage;
+    };
+    QVector<Ranked> ranked;
+    for (int i = 0; i < m_allApps.size(); ++i) {
+        const AppEntry &app = m_allApps.at(i);
+        // Pinned apps stay searchable; only entries the user hid are affected
+        if (!m_searchOptions.includeHidden && isUserHidden(app.id)) {
+            continue;
+        }
+        const int score = scoreEntry(app, needle, words);
+        if (score > 0) {
+            ranked.append({{i, score}, m_searchOptions.rankByUsage ? usageOf(app.id) : 0.0});
+        }
+    }
+    // Typos are only a last resort
+    if (std::any_of(ranked.cbegin(), ranked.cend(), [](const Ranked &r) { return r.hit.score > MatchTypo; })) {
+        ranked.removeIf([](const Ranked &r) { return r.hit.score <= MatchTypo; });
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
+        return a.hit.score != b.hit.score ? a.hit.score > b.hit.score : a.usage > b.usage;
+    });
+
+    QVector<SearchHit> hits;
+    const int count = m_searchOptions.maxResults > 0 ? qMin<int>(m_searchOptions.maxResults, ranked.size()) : ranked.size();
+    hits.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        hits.append(ranked.at(i).hit);
+    }
+    return hits;
+}
+
+QVector<SearchHit> AppListModel::searchSettingsPages(const QString &text) const
+{
+    const QString needle = foldForSearch(text.trimmed(), m_activeLocale);
+    QVector<SearchHit> hits;
+    if (needle.size() < 2) {
+        return hits;
+    }
+    const QStringList words = splitWords(needle);
+    for (int i = 0; i < m_settingsPages.size(); ++i) {
+        const int score = scoreEntry(m_settingsPages.at(i), needle, words);
+        if (score >= MatchKeyword) {
+            hits.append({i, score});
+        }
+    }
+    std::stable_sort(hits.begin(), hits.end(), [](const SearchHit &a, const SearchHit &b) { return a.score > b.score; });
+    return hits;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Usage statistics
+// ---------------------------------------------------------------------------------------------
+
+static constexpr double kUsageHalfLifeSeconds = 30.0 * 24 * 3600;
+
+static double decayedUsage(double score, qint64 last, qint64 now)
+{
+    return score * std::exp2(-static_cast<double>(qMax<qint64>(0, now - last)) / kUsageHalfLifeSeconds);
+}
+
+void AppListModel::loadUsage()
+{
+    if (m_usageLoaded) {
+        return;
+    }
+    m_usageLoaded = true;
+    QFile file(QDir::homePath() + QLatin1String(PlasmaPlusBrand::kUsageRelPath));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        const QJsonObject entry = it.value().toObject();
+        const double score = entry.value(QStringLiteral("score")).toDouble();
+        if (std::isfinite(score) && score > 0) {
+            m_usage.insert(it.key(), {score, static_cast<qint64>(entry.value(QStringLiteral("last")).toDouble())});
+        }
+    }
+}
+
+double AppListModel::usageOf(const QString &appId) const
+{
+    const auto it = m_usage.constFind(appId);
+    return it == m_usage.cend() ? 0.0 : decayedUsage(it->score, it->last, QDateTime::currentSecsSinceEpoch());
+}
+
+void AppListModel::noteLaunched(const QString &appId)
+{
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    Usage &usage = m_usage[appId];
+    usage.score = decayedUsage(usage.score, usage.last, now) + 1.0;
+    usage.last = now;
+
+    QJsonObject root;
+    for (auto it = m_usage.cbegin(); it != m_usage.cend(); ++it) {
+        if (decayedUsage(it->score, it->last, now) > 0.01) { // forget what has not been used for months
+            root.insert(it.key(), QJsonObject{{QStringLiteral("score"), it->score}, {QStringLiteral("last"), static_cast<double>(it->last)}});
+        }
+    }
+    writeInBackground(QDir::homePath() + QLatin1String(PlasmaPlusBrand::kUsageRelPath), QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
 QVariantMap AppListModel::get(int row) const
@@ -903,14 +1324,6 @@ bool AppListModel::launchEntry(const AppEntry &entry)
     return started;
 }
 
-bool AppListModel::launchAt(int row)
-{
-    if (row < 0 || row >= m_filteredIndices.size()) {
-        return false;
-    }
-    return launchEntry(m_allApps.at(m_filteredIndices.at(row)));
-}
-
 QString AppListModel::layoutFilePath() const
 {
     return QDir::homePath() + QLatin1String(PlasmaPlusBrand::kLayoutRelPath);
@@ -983,10 +1396,6 @@ static QString readMimeDefaultDesktopId(const QString &mimeType)
 void AppListModel::loadDockedAppIds()
 {
     m_dockedAppIds.clear();
-    if (!m_hideDockedApps) {
-        return;
-    }
-
     const QString appletsPath = appletsConfigPath();
     QFile file(appletsPath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -1130,8 +1539,7 @@ void AppListModel::loadMenuHiddenAppIds()
 bool AppListModel::isAppHiddenFromGrid(const QString &appId) const
 {
     return (m_hideDockedApps && m_dockedAppIds.contains(appId))
-        || m_menuHiddenAppIds.contains(appId)
-        || m_userNoDisplayHiddenIds.contains(appId);
+        || isUserHidden(appId);
 }
 
 bool AppListModel::isGridItemVisible(const GridItem &item) const
@@ -1427,8 +1835,10 @@ void AppListModel::notifyGridChanged()
 
 void AppListModel::loadAndReconcileLayout()
 {
+    flushPendingWrites(); // the file has to hold the latest changes
     m_allPages.clear();
     m_folders.clear();
+    m_layoutHiddenIds.clear();
 
     QSet<QString> placedAppIds;
     QSet<QString> usedFolderIds;
@@ -1493,6 +1903,10 @@ void AppListModel::loadAndReconcileLayout()
         }
         if (doc.isObject()) {
             const QJsonObject rootObj = doc.object();
+            const QJsonArray hidden = rootObj.value(QStringLiteral("hidden")).toArray();
+            for (const QJsonValue &appId : hidden) {
+                m_layoutHiddenIds.insert(appId.toString());
+            }
             if (rootObj.contains(QStringLiteral("pages")) && rootObj.value(QStringLiteral("pages")).isArray()) {
                 const QJsonArray pagesArray = rootObj.value(QStringLiteral("pages")).toArray();
                 for (const QJsonValue &pageVal : pagesArray) {
@@ -1567,13 +1981,8 @@ void AppListModel::loadAndReconcileLayout()
     notifyGridChanged();
 }
 
-void AppListModel::saveLayout() const
+void AppListModel::saveLayout()
 {
-    const QString path = layoutFilePath();
-    std::error_code ec;
-    std::filesystem::create_directories(
-        std::filesystem::path(QFileInfo(path).absolutePath().toUtf8().constData()), ec);
-
     QJsonArray pagesArray;
     for (const QVector<GridItem> &page : m_allPages) {
         int lastNonEmpty = -1;
@@ -1621,12 +2030,14 @@ void AppListModel::saveLayout() const
 
     QJsonObject root;
     root.insert(QStringLiteral("pages"), pagesArray);
-
-    QSaveFile file(path);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        file.commit();
+    if (!m_layoutHiddenIds.isEmpty()) {
+        QStringList hidden(m_layoutHiddenIds.cbegin(), m_layoutHiddenIds.cend());
+        hidden.sort();
+        root.insert(QStringLiteral("hidden"), QJsonArray::fromStringList(hidden));
     }
+
+    m_pendingLayout = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    m_saveTimer->start();
 }
 
 QVariantMap AppListModel::buildItemMap(const GridItem &item) const
@@ -1670,7 +2081,7 @@ QVariantMap AppListModel::buildItemMap(const GridItem &item) const
             continue;
         }
         ++validCount;
-        if (previewIcons.size() < 4) {
+        if (previewIcons.size() < 9) { // the largest preview is 3 x 3
             previewIcons.append(m_allApps.at(appIdx).iconName);
         }
     }
@@ -1711,21 +2122,6 @@ QVariantMap AppListModel::getPageItem(int pageIndex, int slotIndex) const
     return buildItemMap(page.at(slotIndex));
 }
 
-QVariantMap AppListModel::getGridItem(int index) const
-{
-    if (index < 0) {
-        return {};
-    }
-    int remaining = index;
-    for (const auto &page : m_visiblePages) {
-        if (remaining < page.size()) {
-            return buildItemMap(page.at(remaining));
-        }
-        remaining -= page.size();
-    }
-    return {};
-}
-
 QVariantList AppListModel::getFolderApps(const QString &folderId) const
 {
     const auto it = m_folders.constFind(folderId);
@@ -1753,32 +2149,88 @@ QVariantList AppListModel::getFolderApps(const QString &folderId) const
     return result;
 }
 
-bool AppListModel::launchGridApp(int gridIndex)
-{
-    if (gridIndex < 0) {
-        return false;
-    }
-    int remaining = gridIndex;
-    for (const auto &page : m_visiblePages) {
-        if (remaining < page.size()) {
-            const GridItem &item = page.at(remaining);
-            if (isEmptyGridItem(item) || item.isFolder) {
-                return false;
-            }
-            return launchAppById(item.id);
-        }
-        remaining -= page.size();
-    }
-    return false;
-}
-
 bool AppListModel::launchAppById(const QString &appId)
 {
     const int appIdx = m_appIndexById.value(appId, -1);
     if (appIdx < 0) {
         return false;
     }
-    return launchEntry(m_allApps.at(appIdx));
+    const AppEntry entry = m_allApps.at(appIdx);
+    if (!launchEntry(entry)) {
+        return false;
+    }
+    noteLaunched(entry.id);
+    return true;
+}
+
+bool AppListModel::launchAction(const QString &appId, int actionIndex)
+{
+    const int appIdx = m_appIndexById.value(appId, -1);
+    if (appIdx < 0 || actionIndex < 0 || actionIndex >= m_allApps.at(appIdx).actions.size()) {
+        return false;
+    }
+    AppEntry entry = m_allApps.at(appIdx);
+    entry.execLine = entry.actions.at(actionIndex).execLine;
+    if (!launchEntry(entry)) {
+        return false;
+    }
+    noteLaunched(entry.id);
+    return true;
+}
+
+bool AppListModel::launchSettingsPage(const QString &pageId)
+{
+    const auto it = std::find_if(m_settingsPages.cbegin(), m_settingsPages.cend(), [&pageId](const AppEntry &page) {
+        return page.id == pageId;
+    });
+    return it != m_settingsPages.cend() && launchEntry(*it);
+}
+
+bool AppListModel::launchCommand(const QString &commandLine)
+{
+    KShell::Errors error = KShell::NoError;
+    const QStringList args = KShell::splitArgs(commandLine, KShell::TildeExpand, &error);
+    if (error != KShell::NoError || args.isEmpty()) {
+        return false;
+    }
+    qint64 pid = 0;
+    if (!QProcess::startDetached(args.first(), args.mid(1), QDir::homePath(), &pid)) {
+        return false;
+    }
+    moveToAppScope(pid, QFileInfo(args.first()).fileName());
+    return true;
+}
+
+QVariantList AppListModel::appActions(const QString &appId) const
+{
+    QVariantList result;
+    const int appIdx = m_appIndexById.value(appId, -1);
+    if (appIdx >= 0) {
+        for (const AppAction &action : m_allApps.at(appIdx).actions) {
+            result.append(QVariantMap{{QStringLiteral("name"), action.name}, {QStringLiteral("iconName"), action.iconName}});
+        }
+    }
+    return result;
+}
+
+QString AppListModel::appIdForWindow(const QString &desktopFileName, const QString &resourceClass) const
+{
+    for (const QString &name : {desktopFileName, resourceClass}) {
+        if (name.isEmpty()) {
+            continue;
+        }
+        const QString lower = QFileInfo(name).fileName().toLower();
+        const QString file = lower.endsWith(QLatin1String(".desktop")) ? lower : lower + QStringLiteral(".desktop");
+        auto it = m_appIdLowerToCanonical.constFind(file);
+        if (it != m_appIdLowerToCanonical.cend()) {
+            return *it;
+        }
+        it = m_appIdByWmClass.constFind(lower);
+        if (it != m_appIdByWmClass.cend()) {
+            return *it;
+        }
+    }
+    return {};
 }
 
 QVariantMap AppListModel::movePageItem(int fromPage, int fromSlot, int toPage, int toSlot)
@@ -1957,7 +2409,7 @@ QString AppListModel::dropOntoPageItem(int srcPage, int srcSlot, int dstPage, in
         resultFolderId = generateFolderId();
         FolderEntry folder;
         folder.id = resultFolderId;
-        folder.name = QStringLiteral("Folder");
+        folder.name = suggestedFolderName(dst.id, src.id);
         folder.appIds = {dst.id, src.id};
 
         m_folders.insert(resultFolderId, folder);
@@ -2011,54 +2463,6 @@ void AppListModel::compactEmptyPages()
     rebuildVisibleGrid();
     saveLayout();
     notifyGridChanged();
-}
-
-void AppListModel::moveGridItem(int fromIndex, int toIndex)
-{
-    if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) {
-        return;
-    }
-    auto flatToPage = [&](int flat, int *outP, int *outS) -> bool {
-        int rem = flat;
-        for (int p = 0; p < m_visiblePages.size(); ++p) {
-            if (rem < m_visiblePages.at(p).size()) {
-                *outP = p;
-                *outS = rem;
-                return true;
-            }
-            rem -= m_visiblePages.at(p).size();
-        }
-        return false;
-    };
-    int fp = -1, fs = -1, tp = -1, ts = -1;
-    if (flatToPage(fromIndex, &fp, &fs) && flatToPage(toIndex, &tp, &ts)) {
-        movePageItem(fp, fs, tp, ts);
-        compactEmptyPages();
-    }
-}
-
-QString AppListModel::dropOntoGridItem(int sourceIndex, int targetIndex)
-{
-    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex == targetIndex) {
-        return {};
-    }
-    auto flatToPage = [&](int flat, int *outP, int *outS) -> bool {
-        int rem = flat;
-        for (int p = 0; p < m_visiblePages.size(); ++p) {
-            if (rem < m_visiblePages.at(p).size()) {
-                *outP = p;
-                *outS = rem;
-                return true;
-            }
-            rem -= m_visiblePages.at(p).size();
-        }
-        return false;
-    };
-    int sp = -1, ss = -1, dp = -1, ds = -1;
-    if (flatToPage(sourceIndex, &sp, &ss) && flatToPage(targetIndex, &dp, &ds)) {
-        return dropOntoPageItem(sp, ss, dp, ds);
-    }
-    return {};
 }
 
 void AppListModel::renameFolder(const QString &folderId, const QString &newName)
@@ -2206,7 +2610,7 @@ QString AppListModel::createFolderWithApp(int page, int slot, const QString &nam
     const QString trimmedName = name.trimmed();
     FolderEntry folder;
     folder.id = folderId;
-    folder.name = trimmedName.isEmpty() ? QStringLiteral("Folder") : trimmedName;
+    folder.name = trimmedName.isEmpty() ? suggestedFolderName(item.id, item.id) : trimmedName;
     folder.appIds = {item.id};
 
     m_folders.insert(folderId, folder);
@@ -2388,6 +2792,60 @@ QVariantList AppListModel::listFolders() const
     return result;
 }
 
+QString AppListModel::folderName(const QString &folderId) const
+{
+    const auto it = m_folders.constFind(folderId);
+    return it == m_folders.cend() ? QString() : it->name;
+}
+
+// Named after what both applications have in common, going from specific to general categories
+QString AppListModel::suggestedFolderName(const QString &firstAppId, const QString &secondAppId) const
+{
+    static constexpr struct {
+        const char *category;
+        const char *name;
+    } names[] = {
+        {"Game", "Games"},          {"Development", "Development"}, {"Office", "Office"},   {"Graphics", "Graphics"},
+        {"AudioVideo", "Multimedia"}, {"Audio", "Multimedia"},      {"Video", "Multimedia"}, {"Education", "Education"},
+        {"Science", "Science"},     {"Network", "Internet"},        {"Settings", "Settings"}, {"System", "System"},
+        {"Utility", "Utilities"},
+    };
+    const int first = m_appIndexById.value(firstAppId, -1);
+    const int second = m_appIndexById.value(secondAppId, -1);
+    if (m_autoNameFolders && first >= 0 && second >= 0) {
+        for (const auto &entry : names) {
+            const QLatin1String category(entry.category);
+            if (m_allApps.at(first).categories.contains(category) && m_allApps.at(second).categories.contains(category)) {
+                return QString::fromLatin1(entry.name);
+            }
+        }
+    }
+    return QStringLiteral("Folder");
+}
+
+void AppListModel::hideApp(const QString &appId)
+{
+    if (!m_appIndexById.contains(appId) || m_layoutHiddenIds.contains(appId)) {
+        return;
+    }
+    m_layoutHiddenIds.insert(appId);
+    rebuildVisibleGrid();
+    saveLayout();
+    notifyGridChanged();
+}
+
+void AppListModel::unhideAllApps()
+{
+    if (m_layoutHiddenIds.isEmpty()) {
+        return;
+    }
+    m_layoutHiddenIds.clear();
+    normalizeAllPages(); // apps that come back may no longer fit on their page
+    rebuildVisibleGrid();
+    saveLayout();
+    notifyGridChanged();
+}
+
 void AppListModel::sortPage(int pageIndex)
 {
     if (pageIndex < 0 || pageIndex >= m_visiblePages.size()) {
@@ -2440,22 +2898,4 @@ void AppListModel::sortPage(int pageIndex)
     m_allPages[allPage] = sortedPage;
 
     compactEmptyPages();
-}
-
-void AppListModel::resetGridLayout()
-{
-    QFile::remove(layoutFilePath());
-    m_folders.clear();
-    m_allPages.clear();
-    m_allPages.append(QVector<GridItem>{});
-
-    for (const AppEntry &app : m_allApps) {
-        if (!isAppHiddenFromGrid(app.id) && visibleItemCountInRawPage(m_allPages.last()) >= m_maxItemsPerPage) {
-            m_allPages.append(QVector<GridItem>{});
-        }
-        m_allPages.last().append(GridItem{false, app.id, false});
-    }
-
-    rebuildVisibleGrid();
-    notifyGridChanged();
 }

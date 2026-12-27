@@ -396,7 +396,13 @@ Item {
     property Component delegate
     property var layout: null
     property bool dragActive: false
+    property int selectedIndex: -1
+    property int count: 0
+    enum Direction { Left, Right, Up, Down }
     signal activated()
+    function resetSelected() {}
+    function selectNextItem(direction) { return false }
+    function selectLastItem(direction) { return false }
 }
 EOF
 
@@ -410,6 +416,9 @@ Item {
     property bool closeButtonVisible: true
     property bool windowTitleVisible: true
     property real targetScale: 1.0
+    property var window
+    property int index: 0
+    readonly property bool selected: false
     property var activeDragHandler: QtObject { property bool active: false }
     property Item contentItem: null
 }

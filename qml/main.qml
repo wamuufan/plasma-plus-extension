@@ -11,12 +11,12 @@ KWinComponents.SceneEffect {
     readonly property real partialActivationFactor: ctrl.partialActivationFactor
     property int startRetryCount: 0
 
+    // After an update KWin may load these files while the previous plugin is still in memory. The
+    // scene would be broken then, so wait for the next login instead.
+    readonly property bool pluginMatches: ctrl.sceneApiVersion === 2
+
     function resetControllerAfterExternalStop() {
-        if (ctrl.forceResetState !== undefined) {
-            ctrl.forceResetState()
-        } else {
-            ctrl.deactivate()
-        }
+        ctrl.forceResetState()
     }
 
     function isLockScreenWindow(win) {
@@ -55,6 +55,11 @@ KWinComponents.SceneEffect {
 
     function syncEffectVisibility() {
         if (ctrl.sceneVisible) {
+            if (!effect.pluginMatches) {
+                console.warn("Plasma Plus was updated. Log out and back in to use it.")
+                effect.resetControllerAfterExternalStop()
+                return
+            }
             if (ctrl.screenLocked || effect.hasActiveLockScreenWindow()) {
                 effect.syncLockScreenState(true)
                 return
@@ -99,9 +104,12 @@ KWinComponents.SceneEffect {
         effect.syncEffectVisibility()
     }
 
+    // KWin runs one full-screen effect at a time and refuses ours until the other one is done. Its
+    // desktop switching animation takes about a second, most of it no longer visible, so wait for
+    // it instead of losing the key press.
     Timer {
         id: effectStartRetryTimer
-        interval: 45
+        interval: 30
         repeat: true
         onTriggered: {
             if (!ctrl.sceneVisible || effect.visible) {
@@ -110,16 +118,104 @@ KWinComponents.SceneEffect {
                 return
             }
             effect.startRetryCount += 1
+            ctrl.holdOpening(true) // so that the opening animation still starts from the beginning
             effect.visible = true
+            ctrl.holdOpening(false)
             if (effect.visible) {
                 stop()
                 effect.startRetryCount = 0
                 return
             }
-            if (effect.startRetryCount >= 6) {
+            if (effect.startRetryCount >= 80) {
                 stop()
                 effect.startRetryCount = 0
                 effect.resetControllerAfterExternalStop()
+            }
+        }
+    }
+
+    // =========================================================================
+    // DYNAMIC DESKTOPS: always one empty desktop at the end, none in between
+    // =========================================================================
+    readonly property bool dynamicDesktops: ctrl.options.DynamicDesktops === true
+    onDynamicDesktopsChanged: desktopBalanceTimer.restart()
+
+    // Session restore puts windows on their old desktops during login; do not remove those before
+    Timer {
+        id: desktopSettleTimer
+        interval: 10000
+        running: true
+        onTriggered: desktopBalanceTimer.restart()
+    }
+
+    Timer {
+        id: desktopBalanceTimer
+        interval: 250
+        onTriggered: effect.balanceDesktops()
+    }
+
+    function balanceDesktops() {
+        if (!dynamicDesktops || desktopSettleTimer.running || ctrl.screenLocked) {
+            return
+        }
+        if (ctrl.windowDragActive || ctrl.desktopGestureInProgress || ctrl.carouselAnimating) {
+            desktopBalanceTimer.restart()
+            return
+        }
+        const desktops = KWinComponents.Workspace.desktops || []
+        const last = desktops.length - 1
+        const used = []
+        const shown = []
+        const screens = KWinComponents.Workspace.screens || []
+        for (let i = 0; i <= last; ++i) {
+            used.push(false)
+            shown.push(desktops[i] === KWinComponents.Workspace.currentDesktop)
+            for (let s = 0; s < screens.length && KWinComponents.Workspace.currentDesktopForScreen !== undefined; ++s) {
+                shown[i] = shown[i] || desktops[i] === KWinComponents.Workspace.currentDesktopForScreen(screens[s])
+            }
+        }
+        const windows = KWinComponents.Workspace.windows || []
+        for (let w = 0; w < windows.length; ++w) {
+            const win = windows[w]
+            if (!win || win.deleted || win.skipTaskbar || !(win.normalWindow || win.dialog || win.utility)) {
+                continue
+            }
+            const on = win.desktops || [] // empty: on all desktops, which keeps none of them in use
+            for (let d = 0; d < on.length; ++d) {
+                for (let i = 0; i <= last; ++i) {
+                    used[i] = used[i] || desktops[i] === on[d]
+                }
+            }
+        }
+
+        // One change at a time; the change itself triggers the next check
+        if (used[last]) {
+            if (desktops.length < 25) {
+                ctrl.createDesktop(null, Array.from(desktops, function(d) { return d.name }))
+            }
+            return
+        }
+        for (let i = last - 1; i >= 0; --i) {
+            if (!used[i] && !shown[i]) {
+                ctrl.removeDesktop(String(desktops[i].id))
+                return
+            }
+        }
+        // The user is on the empty desktop next to the last one: that one is enough
+        if (last > 0 && !used[last - 1] && !shown[last]) {
+            ctrl.removeDesktop(String(desktops[last].id))
+        }
+    }
+
+    // Windows that are moved to another desktop
+    Instantiator {
+        active: effect.dynamicDesktops
+        model: KWinComponents.WindowModel {}
+        delegate: Connections {
+            target: model.window
+            ignoreUnknownSignals: true
+            function onDesktopsChanged() {
+                desktopBalanceTimer.restart()
             }
         }
     }
@@ -235,6 +331,16 @@ KWinComponents.SceneEffect {
 
         function onCurrentDesktopChanged() {
             ctrl.notifyDesktopChanged()
+            desktopBalanceTimer.restart()
+        }
+
+        function onDesktopsChanged() {
+            const win = ctrl.takeWindowForNewDesktop()
+            const desktops = KWinComponents.Workspace.desktops || []
+            if (win && !win.deleted && desktops.length > 0) {
+                win.desktops = [desktops[desktops.length - 1]]
+            }
+            desktopBalanceTimer.restart()
         }
 
         function handleWorkspaceWindowEvent(win) {
@@ -269,10 +375,12 @@ KWinComponents.SceneEffect {
                 effect.syncLockScreenState(true)
                 return
             }
+            desktopBalanceTimer.restart()
             handleWorkspaceWindowEvent(win)
         }
 
         function onWindowRemoved(win) {
+            desktopBalanceTimer.restart()
             if (effect.isLockScreenWindow(win) || ctrl.screenLocked) {
                 effect.syncLockScreenState(false)
             }
@@ -283,14 +391,14 @@ KWinComponents.SceneEffect {
         name: "PlasmaPlusToggle"
         text: "Toggle Plasma Plus Overview"
         sequence: "Meta+W"
-        onActivated: ctrl.handleMetaToggle()
+        onActivated: ctrl.handleMetaToggle(effectStartRetryTimer.running)
     }
 
     KWinComponents.ShortcutHandler {
         name: "PlasmaPlusApps"
         text: "Toggle Plasma Plus App Grid"
         sequence: "Meta+A"
-        onActivated: ctrl.handleAppsShortcut()
+        onActivated: ctrl.handleAppsShortcut(effectStartRetryTimer.running)
     }
 
     // Screen edges and corners; the delay and push distance come from KDE's Screen Edges page

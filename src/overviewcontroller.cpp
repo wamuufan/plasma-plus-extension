@@ -3,15 +3,20 @@
 
 #include <KConfigGroup>
 #include <KSharedConfig>
+#include <KShell>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDateTime>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QStyleHints>
-
-static int s_lastSwipeDir = OverviewController::DirInvalid;
 
 static int directionIndex(int dir)
 {
@@ -32,6 +37,7 @@ static int directionIndex(int dir)
 OverviewController::OverviewController(QObject *parent)
     : QObject(parent)
     , m_appsModel(new AppListModel(this))
+    , m_searchModel(new SearchModel(m_appsModel, this))
     , m_shutdownTimer(new QTimer(this))
     , m_swipeEndTimer(new QTimer(this))
     , m_panelClicker(new PanelClicker(this))
@@ -153,8 +159,24 @@ int OverviewController::configuredSwipeAction(int fingers, int dir) const
     return OverviewConfig::Disabled;
 }
 
+// Changes whenever one of the config files read by loadSystemSettings() is written
+QString OverviewController::configFilesStamp()
+{
+    QString stamp;
+    for (const QString &name : {QStringLiteral("kwinrc"), QStringLiteral("kdeglobals")}) {
+        const QStringList paths = QStandardPaths::locateAll(QStandardPaths::GenericConfigLocation, name);
+        for (const QString &path : paths) {
+            const QFileInfo info(path);
+            stamp += path + QLatin1Char(':') + QString::number(info.lastModified().toMSecsSinceEpoch())
+                + QLatin1Char(':') + QString::number(info.size()) + QLatin1Char('\n');
+        }
+    }
+    return stamp;
+}
+
 void OverviewController::loadSystemSettings()
 {
+    m_configStamp = configFilesStamp();
     auto kwinCfg = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
     kwinCfg->reparseConfiguration();
     const KConfigGroup windowsGroup = kwinCfg->group(QStringLiteral("Windows"));
@@ -242,11 +264,16 @@ void OverviewController::loadSystemSettings()
         Q_EMIT touchEdgesChanged();
     }
 
-    m_appsModel->setSearchOptions(m_cfg.searchMaxResults, m_cfg.searchHiddenApps);
-    m_appsModel->setHideDockedApps(m_cfg.hideDockedAppsInGrid);
-    m_appsModel->setMaxItemsPerPage(m_cfg.appGridColumns * m_cfg.appGridRows);
-    m_appsModel->setFreePlacement(m_cfg.appGridFreePlacement);
-    m_appsModel->setFoldersDisabled(m_cfg.folderMode == OverviewConfig::FoldersDisabled);
+    m_searchModel->setConfig(m_cfg);
+    m_appsModel->setSearchOptions({.maxResults = m_cfg.searchMaxResults,
+                                   .includeHidden = m_cfg.searchHiddenApps,
+                                   .fuzzy = m_cfg.searchFuzzy,
+                                   .rankByUsage = m_cfg.searchRankByUsage});
+    m_appsModel->setGridOptions({.hideDockedApps = m_cfg.hideDockedAppsInGrid,
+                                 .maxItemsPerPage = m_cfg.appGridColumns * m_cfg.appGridRows,
+                                 .freePlacement = m_cfg.appGridFreePlacement,
+                                 .foldersDisabled = m_cfg.folderMode == OverviewConfig::FoldersDisabled,
+                                 .autoNameFolders = m_cfg.folderAutoName});
 
     if (m_cfg.doubleTapMs > 0) {
         m_doubleTapThresholdMs = m_cfg.doubleTapMs;
@@ -258,7 +285,7 @@ void OverviewController::loadSystemSettings()
 void OverviewController::reloadConfiguration()
 {
     loadSystemSettings();
-    m_appsModel->reloadAsync();
+    m_appsModel->reloadAsync(true); // the settings page may have reset the layout
 }
 
 void OverviewController::setOverviewFactor(qreal factor)
@@ -320,7 +347,6 @@ void OverviewController::setCarouselAnimating(bool animating)
         return;
     }
     m_carouselAnimating = animating;
-    m_desktopTransitionTimer.restart();
     Q_EMIT carouselAnimatingChanged();
 }
 
@@ -392,29 +418,6 @@ void OverviewController::setScreenLocked(bool locked)
     }
 }
 
-int OverviewController::workspaceOrientation() const
-{
-    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceHorizontalWorkspaces) {
-        return OverviewConfig::Horizontal;
-    }
-    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceVerticalWorkspaces) {
-        return OverviewConfig::Vertical;
-    }
-    return (effectiveDesktopRows() > 1 && effectiveDesktopColumns() == 1)
-        ? OverviewConfig::Vertical
-        : OverviewConfig::Horizontal;
-}
-
-int OverviewController::systemDesktopGridColumns() const
-{
-    return qMax(1, m_hostDesktopGridWidth);
-}
-
-int OverviewController::systemDesktopGridRows() const
-{
-    return qMax(1, m_hostDesktopGridHeight);
-}
-
 int OverviewController::effectiveDesktopColumns() const
 {
     switch (m_cfg.workspaceLayoutMode) {
@@ -457,64 +460,6 @@ QPoint OverviewController::desktopGridCoordsByIndex(int index) const
         return QPoint(index % cols, index / cols);
     }
     }
-}
-
-int OverviewController::desktopIndexInDirection(int fromIndex, int dx, int dy) const
-{
-    const int count = m_hostDesktopCount;
-    if (fromIndex < 0 || fromIndex >= count) {
-        return -1;
-    }
-    if (dx == 0 && dy == 0) {
-        return fromIndex;
-    }
-    if (count <= 1) {
-        return -1;
-    }
-
-    const bool wrap = m_wrapAroundDesktops;
-    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceHorizontalWorkspaces) {
-        if (dx == 0) {
-            return -1;
-        }
-        int target = fromIndex + dx;
-        if (wrap) {
-            target = ((target % count) + count) % count;
-            return (target == fromIndex) ? -1 : target;
-        }
-        return (target >= 0 && target < count) ? target : -1;
-    }
-    if (m_cfg.workspaceLayoutMode == OverviewConfig::ForceVerticalWorkspaces) {
-        if (dy == 0) {
-            return -1;
-        }
-        int target = fromIndex + dy;
-        if (wrap) {
-            target = ((target % count) + count) % count;
-            return (target == fromIndex) ? -1 : target;
-        }
-        return (target >= 0 && target < count) ? target : -1;
-    }
-
-    const int cols = qMax(1, m_hostDesktopGridWidth);
-    const int rows = qMax(1, m_hostDesktopGridHeight);
-    int col = fromIndex % cols;
-    int row = fromIndex / cols;
-    int targetCol = col + dx;
-    int targetRow = row + dy;
-
-    if (wrap) {
-        targetCol = ((targetCol % cols) + cols) % cols;
-        targetRow = ((targetRow % rows) + rows) % rows;
-    } else if (targetCol < 0 || targetCol >= cols || targetRow < 0 || targetRow >= rows) {
-        return -1;
-    }
-
-    const int target = targetRow * cols + targetCol;
-    if (target < 0 || target >= count || target == fromIndex) {
-        return -1;
-    }
-    return target;
 }
 
 int OverviewController::currentDesktopIndex() const
@@ -616,7 +561,7 @@ void OverviewController::setSearchText(const QString &text)
         return;
     }
     m_searchText = text;
-    m_appsModel->setFilterText(text);
+    m_searchModel->setText(text);
     Q_EMIT searchTextChanged();
 }
 
@@ -624,12 +569,17 @@ void OverviewController::ensureRunning()
 {
     m_shutdownTimer->stop();
     if (!m_sceneVisible) {
-        loadSystemSettings();
+        // Changes are announced over D-Bus; this catches files edited by hand. Parsing them every
+        // time would delay the first frame.
+        if (configFilesStamp() != m_configStamp) {
+            loadSystemSettings();
+        }
         if (!m_searchText.isEmpty()) {
             setSearchText(QString());
         }
         m_sceneVisible = true;
         Q_EMIT sceneVisibleChanged();
+        locateAppsButtons();
     }
 }
 
@@ -643,8 +593,7 @@ void OverviewController::resetSwipeTrackers()
 
 void OverviewController::notifyDesktopChanged()
 {
-    s_lastSwipeDir = DirInvalid;
-    m_desktopTransitionTimer.restart();
+    m_lastSwipeDir = DirInvalid;
     // If an accidental micro-vertical swipe just locked right as KWin's native horizontal
     // switcher changed desktops, abort it cleanly before it jitters Overview/App Grid.
     if ((m_swipeTarget == SwipeTarget::OpenApps
@@ -731,7 +680,7 @@ void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProg
 
         if (m_swipeCooldownTimer.isValid()
             && m_swipeCooldownTimer.elapsed() < m_cfg.swipeCooldownMs
-            && dir == s_lastSwipeDir) {
+            && dir == m_lastSwipeDir) {
             resetSwipeTrackers();
             return;
         }
@@ -744,7 +693,6 @@ void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProg
             m_lastRawByDir = {0.0, 0.0, 0.0, 0.0};
             m_swipeStartDesktopIndex = currentDesktopIndex();
             m_swipeLockBaseline = 0.0;
-            m_swipeLastRaw = 0.0;
             m_swipeLastMapped = 0.0;
             m_swipePeakMapped = 0.0;
             m_swipeVelocity = 0.0;
@@ -816,7 +764,7 @@ void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProg
         m_swipeTarget = target;
         m_activeSwipeFingers = fingers;
         m_activeSwipeDir = winningDir;
-        s_lastSwipeDir = winningDir;
+        m_lastSwipeDir = winningDir;
         m_desktopSwipeInOverview = false;
 
         if (openedAppsDirectly) {
@@ -875,7 +823,6 @@ void OverviewController::handleSwipeProgress(int fingers, int dir, qreal rawProg
             m_swipeVelocity = m_swipeVelocity * 0.45 + instVel * 0.55;
         }
     }
-    m_swipeLastRaw = activeRaw;
     m_swipeLastMapped = mapped;
     m_swipePeakMapped = qMax(m_swipePeakMapped, mapped);
 
@@ -981,7 +928,6 @@ void OverviewController::finishSwipe(bool forcedCommit)
     resetSwipeTrackers();
     m_swipeSampleTimer.invalidate();
     m_swipeGestureDurationTimer.invalidate();
-    m_swipeLastRaw = 0.0;
     m_swipeLastMapped = 0.0;
     m_swipePeakMapped = 0.0;
     m_swipeVelocity = 0.0;
@@ -1111,6 +1057,17 @@ bool OverviewController::requestPanelClick(QObject *panelWindow, const QPointF &
         deactivate();
         return false;
     }
+    if ((button == Qt::LeftButton || button == Qt::MiddleButton) && isAppsButton(panelWindow, globalPos, screenArea)) {
+        // Same result as a click on the real widget, but without closing the scene, and it also works
+        // when a window covers the real panel
+        const bool wantsApps = button == Qt::LeftButton;
+        if (m_appsMode == wantsApps) {
+            deactivate();
+        } else {
+            toggleAppsMode();
+        }
+        return false;
+    }
     m_panelClickFromApps = m_appsMode;
     if (panelWindow->property("hidden").toBool()) {
         revealPanel(panelWindow, globalPos, screenArea);
@@ -1189,12 +1146,78 @@ void OverviewController::sendPanelClick(const QPointF &globalPos, int button, co
     m_panelClicker->click(globalPos, static_cast<Qt::MouseButton>(button), returnPos);
 }
 
+// Asks plasmashell where our widget is. Asynchronous: until the answer arrives, clicks on it are
+// repeated on the real panel like any other panel click.
+void OverviewController::locateAppsButtons()
+{
+    static const QString script = QStringLiteral(R"(
+const found = [];
+const all = panels();
+for (const panel of all) {
+    // Two panels on one edge cannot be told apart from here
+    if (all.filter(other => other.screen === panel.screen && other.location === panel.location).length > 1) {
+        continue;
+    }
+    const screen = screenGeometry(panel.screen);
+    for (const widget of panel.widgets("%1")) {
+        const rect = widget.geometry;
+        found.push([panel.location, screen.x, screen.y, screen.width, screen.height, rect.x, rect.y, rect.width, rect.height]);
+    }
+}
+print(JSON.stringify(found));
+)").arg(QLatin1String(PlasmaPlusBrand::kPlasmoidId));
+    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
+                                                      QStringLiteral("/PlasmaShell"),
+                                                      QStringLiteral("org.kde.PlasmaShell"),
+                                                      QStringLiteral("evaluateScript"));
+    msg.setAutoStartService(false);
+    msg << script;
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *call) {
+        call->deleteLater();
+        m_appsButtons.clear();
+        const QDBusPendingReply<QString> reply = *call;
+        if (reply.isError()) {
+            return;
+        }
+        const QJsonArray found = QJsonDocument::fromJson(reply.value().toUtf8()).array();
+        for (const QJsonValue &value : found) {
+            const QJsonArray v = value.toArray();
+            const auto rectAt = [&v](int i) {
+                return QRectF(v.at(i).toDouble(), v.at(i + 1).toDouble(), v.at(i + 2).toDouble(), v.at(i + 3).toDouble());
+            };
+            m_appsButtons.append({rectAt(1), v.at(0).toString(), rectAt(5)});
+        }
+    });
+}
+
+bool OverviewController::isAppsButton(const QObject *panelWindow, const QPointF &globalPos, const QRectF &screenArea) const
+{
+    const QRectF panel(panelWindow->property("x").toReal(), panelWindow->property("y").toReal(),
+                       panelWindow->property("width").toReal(), panelWindow->property("height").toReal());
+    const bool horizontal = panel.width() >= panel.height();
+    const QString edge = horizontal
+        ? (panel.center().y() > screenArea.center().y() ? QStringLiteral("bottom") : QStringLiteral("top"))
+        : (panel.center().x() > screenArea.center().x() ? QStringLiteral("right") : QStringLiteral("left"));
+    const QPointF pos = globalPos - panel.topLeft();
+    for (const AppsButton &button : m_appsButtons) {
+        // Only along the panel: like in Plasma, its whole thickness belongs to the widget
+        const bool hit = horizontal ? (pos.x() >= button.rect.left() && pos.x() <= button.rect.right())
+                                    : (pos.y() >= button.rect.top() && pos.y() <= button.rect.bottom());
+        if (hit && !button.rect.isEmpty() && button.edge == edge
+            && (button.screen.topLeft() - screenArea.topLeft()).manhattanLength() < 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool OverviewController::isEchoOfPanelClick(Qt::MouseButton button, bool openedFromApps)
 {
     // Our own dock widget opens App Grid (left) or Overview (middle). If that view was just closed
     // by clicking the widget, the repeated click must not open it again.
     const bool echo = m_panelClickSentTimer.isValid() && m_panelClickSentTimer.elapsed() < 1000
-        && m_panelClickButton == button && m_panelClickFromApps == openedFromApps;
+        && m_panelClickButton == static_cast<int>(button) && m_panelClickFromApps == openedFromApps;
     m_panelClickSentTimer.invalidate();
     return echo;
 }
@@ -1263,19 +1286,14 @@ void OverviewController::realDeactivate()
     }
 }
 
-void OverviewController::toggle()
+void OverviewController::holdOpening(bool hold)
 {
-    if (screenLocked()) {
-        return;
-    }
-    if (!m_sceneVisible || m_shutdownTimer->isActive() || !m_overviewActive) {
-        activate();
-    } else {
-        deactivate();
+    if (m_overviewActive && m_swipeTarget == SwipeTarget::None) {
+        setOverviewFactor(hold ? 0.0 : 1.0);
     }
 }
 
-void OverviewController::handleMetaToggle()
+void OverviewController::handleMetaToggle(bool waiting)
 {
     if (screenLocked()) {
         return;
@@ -1300,13 +1318,13 @@ void OverviewController::handleMetaToggle()
         m_metaTapTimer.invalidate();
         m_appsOpenedDirectly = false;
         toggleAppsMode();
-    } else {
+    } else if (!waiting) {
         m_metaTapTimer.invalidate();
         deactivate();
     }
 }
 
-void OverviewController::handleAppsShortcut()
+void OverviewController::handleAppsShortcut(bool waiting)
 {
     if (screenLocked()) {
         return;
@@ -1323,7 +1341,7 @@ void OverviewController::handleAppsShortcut()
         }
         setAppsFactor(1.0);
         activate();
-    } else {
+    } else if (!waiting || !m_appsMode) {
         m_appsOpenedDirectly = false;
         toggleAppsMode();
     }
@@ -1394,26 +1412,160 @@ void OverviewController::toggleAppsMode()
     }
 }
 
-void OverviewController::launchApp(int row)
+void OverviewController::leaveAfterLaunch()
 {
-    if (m_appsModel->launchAt(row)) {
-        if (m_cfg.closeOnAppGridClick) {
-            deactivate();
-        } else if (!m_searchText.isEmpty()) {
-            setSearchText(QString());
-        }
+    if (m_cfg.closeOnAppGridClick) {
+        deactivate();
+    } else if (!m_searchText.isEmpty()) {
+        setSearchText(QString());
+    }
+}
+
+void OverviewController::activateSearchResult(int row)
+{
+    if (!screenLocked() && m_searchModel->activate(row)) {
+        leaveAfterLaunch();
     }
 }
 
 void OverviewController::launchAppId(const QString &appId)
 {
-    if (m_appsModel->launchAppById(appId)) {
-        if (m_cfg.closeOnAppGridClick) {
-            deactivate();
-        } else if (!m_searchText.isEmpty()) {
-            setSearchText(QString());
+    if (!screenLocked() && m_appsModel->launchAppById(appId)) {
+        leaveAfterLaunch();
+    }
+}
+
+void OverviewController::launchAppAction(const QString &appId, int actionIndex)
+{
+    if (!screenLocked() && m_appsModel->launchAction(appId, actionIndex)) {
+        leaveAfterLaunch();
+    }
+}
+
+void OverviewController::setAppPinned(const QString &appId, bool pinned)
+{
+    // Desktop IDs are file names. Anything else must not get into a script.
+    static const QRegularExpression safeId(QStringLiteral("^[\\w.+@ -]+\\.desktop$"), QRegularExpression::UseUnicodePropertiesOption);
+    if (!safeId.match(appId).hasMatch()) {
+        return;
+    }
+    // The list a task manager starts with. Plasma only stores it once it has been changed.
+    const QString script = QStringLiteral(R"(
+const url = "applications:%1";
+const pin = %2;
+const types = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+for (const type of types) {
+    let done = false;
+    for (const panel of panels()) {
+        for (const widget of panel.widgets(type)) {
+            widget.currentConfigGroup = ["General"];
+            let stored = widget.readConfig("launchers", "");
+            if (typeof stored !== "string") {
+                stored = Array.from(stored).join(",");
+            }
+            let list = stored.split(",").filter(entry => entry.length > 0);
+            if (list.length === 0 && widget.configKeys.indexOf("launchers") < 0) {
+                list = ["applications:systemsettings.desktop", "applications:org.kde.discover.desktop",
+                        "preferred://filemanager", "preferred://browser"];
+            }
+            const others = list.filter(entry => !entry.endsWith(url));
+            if (pin && others.length === list.length) {
+                list.push(url);
+            } else if (!pin) {
+                list = others;
+            }
+            widget.writeConfig("launchers", list.join(","));
+            widget.reloadConfig();
+            done = true;
         }
     }
+    if (done) {
+        break;
+    }
+}
+)").arg(appId, pinned ? QStringLiteral("true") : QStringLiteral("false"));
+    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
+                                                      QStringLiteral("/PlasmaShell"),
+                                                      QStringLiteral("org.kde.PlasmaShell"),
+                                                      QStringLiteral("evaluateScript"));
+    msg.setAutoStartService(false);
+    msg << script;
+    QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
+}
+
+bool OverviewController::canShowAppDetails() const
+{
+    static const bool available = !QStandardPaths::findExecutable(QStringLiteral("plasma-discover")).isEmpty();
+    return available;
+}
+
+void OverviewController::showAppDetails(const QString &appId)
+{
+    QString component = appId;
+    if (component.endsWith(QLatin1String(".desktop"))) {
+        component.chop(8);
+    }
+    if (!screenLocked() && m_appsModel->launchCommand(QStringLiteral("plasma-discover --application ") + KShell::quoteArg(QStringLiteral("appstream://") + component))) {
+        deactivate();
+    }
+}
+
+// KWin's own D-Bus interface: it also saves the change, and the call returns before KWin acts on it
+static void callDesktopManager(const QString &method, const QVariantList &arguments)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.KWin"),
+                                                      QStringLiteral("/VirtualDesktopManager"),
+                                                      QStringLiteral("org.kde.KWin.VirtualDesktopManager"),
+                                                      method);
+    msg.setArguments(arguments);
+    QDBusConnection::sessionBus().asyncCall(msg);
+}
+
+// KWin numbers a new desktop by the count, which gives two desktops the same name once one in the
+// middle was removed. Continue the numbering of the existing names instead. Without any numbered name
+// the result is empty and KWin chooses one.
+static QString nameForNewDesktop(const QStringList &existingNames)
+{
+    static const QRegularExpression numbered(QStringLiteral("^(.*\\D)\\d+$"));
+    for (auto it = existingNames.crbegin(); it != existingNames.crend(); ++it) {
+        const QRegularExpressionMatch match = numbered.match(*it);
+        if (!match.hasMatch()) {
+            continue;
+        }
+        for (int number = existingNames.size() + 1;; ++number) {
+            const QString name = match.captured(1) + QString::number(number);
+            if (!existingNames.contains(name)) {
+                return name;
+            }
+        }
+    }
+    return {};
+}
+
+void OverviewController::createDesktop(QObject *windowToMove, const QStringList &existingNames)
+{
+    m_windowForNewDesktop = windowToMove;
+    callDesktopManager(QStringLiteral("createDesktop"),
+                       {QVariant::fromValue(static_cast<uint>(m_hostDesktopCount)), nameForNewDesktop(existingNames)});
+}
+
+void OverviewController::removeDesktop(const QString &id)
+{
+    if (m_hostDesktopCount > 1) {
+        callDesktopManager(QStringLiteral("removeDesktop"), {id});
+    }
+}
+
+void OverviewController::renameDesktop(const QString &id, const QString &name)
+{
+    callDesktopManager(QStringLiteral("setDesktopName"), {id, name});
+}
+
+QObject *OverviewController::takeWindowForNewDesktop()
+{
+    QObject *window = m_windowForNewDesktop;
+    m_windowForNewDesktop.clear();
+    return window;
 }
 
 bool OverviewController::handleEscapeKey()
@@ -1493,40 +1645,13 @@ void OverviewController::handleScreenSaverActiveChanged(bool active)
     }
 }
 
-bool OverviewController::consumeTaskActivationCloseTrigger(qint64 maxElapsedMs, bool *outTriggered)
+bool OverviewController::consumeTaskActivationCloseTrigger(qint64 maxElapsedMs)
 {
-    const bool metaTriggered = m_metaNumberTimer.isValid() && m_metaNumberTimer.elapsed() < maxElapsedMs;
-    if (outTriggered) {
-        *outTriggered = metaTriggered;
-    }
-    if (!metaTriggered) {
+    if (!m_metaNumberTimer.isValid() || m_metaNumberTimer.elapsed() >= maxElapsedMs) {
         return false;
     }
     m_metaNumberTimer.invalidate();
     return m_cfg.closeOnMetaNumber;
-}
-
-void OverviewController::notifyNormalWindowActivated()
-{
-    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
-        return;
-    }
-    if (consumeTaskActivationCloseTrigger(5000)) {
-        deactivate();
-    }
-}
-
-bool OverviewController::consumeMetaOrDockMinimizeTrigger()
-{
-    if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
-        return false;
-    }
-    bool triggered = false;
-    const bool shouldClose = consumeTaskActivationCloseTrigger(800, &triggered);
-    if (shouldClose) {
-        deactivate();
-    }
-    return triggered;
 }
 
 bool OverviewController::onWorkspaceWindowActivated(bool isMinimized)
@@ -1534,8 +1659,5 @@ bool OverviewController::onWorkspaceWindowActivated(bool isMinimized)
     if (!m_sceneVisible || !m_overviewActive || m_shutdownTimer->isActive()) {
         return false;
     }
-    bool triggered = false;
-    const qint64 windowMs = isMinimized ? 800 : 5000;
-    const bool shouldClose = consumeTaskActivationCloseTrigger(windowMs, &triggered);
-    return shouldClose;
+    return consumeTaskActivationCloseTrigger(isMinimized ? 800 : 5000);
 }
